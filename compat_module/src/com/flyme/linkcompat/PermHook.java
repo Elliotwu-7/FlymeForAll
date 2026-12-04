@@ -1,0 +1,1008 @@
+package com.flyme.linkcompat;
+
+import android.app.ActivityManager;
+import android.content.BroadcastReceiver;
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.Signature;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.display.DisplayManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XposedBridge;
+import de.robv.android.xposed.XposedHelpers;
+import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public class PermHook implements IXposedHookLoadPackage {
+    private static final String TAG = "FlymeLinkCompat";
+    private static final String ALLOWED_CERT_SHA256 =
+            "6894ca96f5a6c0e3cce5903cd409b6c4e2a5f0530e2a1104a8dee4b6cd1d529b";
+
+    private static final Set<String> ALLOWED_PKGS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "com.upuphone.starrynet",
+            "com.flyme.linkUnion",
+            "com.flyme.auto.launcherflow",
+            "com.flyme.auto.cast",
+            "com.flyme.virtualdevice",
+            "com.meizu.alphame",
+            "com.flyme.octonanny",
+            "com.flyme.systemuitools",
+            "com.flyme.linkcompat.keeper",
+            "com.meizu.dataservice",
+            "com.meizu.mzsyncservice",
+            "com.flyme.netadmin",
+            "com.meizu.flyme.launcher"
+    )));
+
+    private static final Map<String, String> SPOOF_PROPS;
+    static {
+        Map<String, String> m = new HashMap<>();
+        m.put("ro.product.brand", "meizu");
+        m.put("ro.product.manufacturer", "meizu");
+        m.put("ro.product.brand.sub", "meizu");
+        m.put("ro.product.model", "Co Pad");
+        m.put("ro.product.device", "LynkCoPad");
+        m.put("ro.product.name", "LynkCo_Pad");
+        m.put("ro.build.product", "LynkCo_Pad");
+        m.put("ro.build.display.id", "Flyme 10.0.0.3APad");
+        m.put("ro.product.flyme.model", "T0743");
+        m.put("ro.meizu.product.model", "T0743");
+        m.put("ro.vendor.meizu.product.model", "T0743");
+        m.put("ro.build.flyme.version", "10");
+        m.put("ro.flyme.version.id", "Flyme 10.0.0.3APad");
+        m.put("ro.flyme.published", "true");
+        m.put("persist.sys.meizu.region", "cn");
+        SPOOF_PROPS = Collections.unmodifiableMap(m);
+    }
+
+    private static final Set<String> LOGGED_PKGS = ConcurrentHashMap.newKeySet();
+
+    // OctoNanny Rear-Seat Care (padcare) real Touch Freeze state (per-process in com.flyme.octonanny)
+    private static volatile boolean sTouchFrozen = false;
+    private static View sFreezeOverlay = null;
+    private static WindowManager sFreezeWm = null;
+    private static final AtomicBoolean sOctoTestRxRegistered = new AtomicBoolean(false);
+    private static volatile ClassLoader sOctoClassLoader = null;
+
+    // AutoCast TaskStackListener registration state (per-process in com.flyme.auto.cast)
+    private static volatile boolean sCastTaskStackRegistered = false;
+
+    private static boolean hasAllowedSignature(Signature[] sigs) {
+        if (sigs == null || sigs.length == 0) return false;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            for (Signature sig : sigs) {
+                if (sig == null) continue;
+                byte[] digest = md.digest(sig.toByteArray());
+                StringBuilder sb = new StringBuilder(64);
+                for (byte b : digest) {
+                    sb.append(String.format("%02x", b & 0xff));
+                }
+                if (ALLOWED_CERT_SHA256.equals(sb.toString())) {
+                    return true;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": digest err " + t);
+        }
+        return false;
+    }
+
+    private static boolean isAllowedPackage(Object androidPkg) {
+        if (androidPkg == null) return false;
+        try {
+            String pkgName = (String) XposedHelpers.callMethod(androidPkg, "getPackageName");
+            if (pkgName == null || !ALLOWED_PKGS.contains(pkgName)) return false;
+            Object signingDetails = XposedHelpers.callMethod(androidPkg, "getSigningDetails");
+            if (signingDetails == null) return false;
+            Signature[] sigs = null;
+            try {
+                sigs = (Signature[]) XposedHelpers.callMethod(signingDetails, "getSignatures");
+            } catch (Throwable ignored) {}
+            if (sigs == null) {
+                try {
+                    sigs = (Signature[]) XposedHelpers.getObjectField(signingDetails, "signatures");
+                } catch (Throwable ignored) {}
+            }
+            if (hasAllowedSignature(sigs)) {
+                if (LOGGED_PKGS.add(pkgName)) {
+                    Log.i(TAG, "Authorizing signature permissions for verified FlymeLink package: " + pkgName);
+                    XposedBridge.log(TAG + ": authorized " + pkgName);
+                }
+                return true;
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": check err " + t);
+        }
+        return false;
+    }
+
+    private static void setBuildField(String name, String value) {
+        try {
+            Field f = Build.class.getDeclaredField(name);
+            f.setAccessible(true);
+            f.set(null, value);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": setBuildField " + name + " err " + t);
+        }
+    }
+
+    private static void spoofCoPadIdentity(XC_LoadPackage.LoadPackageParam lpparam) {
+        setBuildField("BRAND", "meizu");
+        setBuildField("MANUFACTURER", "meizu");
+        setBuildField("MODEL", "Co Pad");
+        setBuildField("DEVICE", "LynkCoPad");
+        setBuildField("PRODUCT", "LynkCo_Pad");
+        setBuildField("DISPLAY", "Flyme 10.0.0.3APad");
+        try {
+            Class<?> sysProps = XposedHelpers.findClassIfExists("android.os.SystemProperties", lpparam.classLoader);
+            if (sysProps != null) {
+                XposedBridge.hookAllMethods(sysProps, "get", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.args != null && param.args.length >= 1 && param.args[0] instanceof String) {
+                            String val = SPOOF_PROPS.get((String) param.args[0]);
+                            if (val != null) {
+                                param.setResult(val);
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": spoof SystemProperties err " + t);
+        }
+        Log.i(TAG, "Spoofed Co Pad identity for " + lpparam.packageName);
+
+        if ("com.flyme.octonanny".equals(lpparam.packageName)) {
+            hookOctoNanny(lpparam);
+        } else if ("com.upuphone.starrynet".equals(lpparam.packageName)) {
+            hookStarryTouchDiag(lpparam);
+        } else if ("com.flyme.auto.cast".equals(lpparam.packageName)) {
+            hookAutoCastPlatformUtils(lpparam);
+        } else if ("com.flyme.auto.launcherflow".equals(lpparam.packageName)
+                || "com.flyme.virtualdevice".equals(lpparam.packageName)) {
+            hookWindowManagerExt(lpparam);
+        } else if ("com.meizu.flyme.launcher".equals(lpparam.packageName)) {
+            hookFlymeLauncherBaseLink(lpparam);
+        }
+    }
+
+    // ==================== OctoNanny: Whitelist + Real PadCare (TouchFreeze & Brightness) ====================
+
+    private static void hookOctoNanny(final XC_LoadPackage.LoadPackageParam lpparam) {
+        sOctoClassLoader = lpparam.classLoader;
+
+        // 1. Whitelist com.flyme.linkcompat.keeper in OctoNanny NannyService
+        try {
+            Class<?> hCls = XposedHelpers.findClassIfExists("com.flyme.octonanny.service.h", lpparam.classLoader);
+            if (hCls != null) {
+                Field f = hCls.getDeclaredField("a");
+                f.setAccessible(true);
+                Object set = f.get(null);
+                if (set instanceof Set) {
+                    ((Set<String>) set).add("com.flyme.linkcompat.keeper");
+                    Log.i(TAG, "Whitelisted com.flyme.linkcompat.keeper in OctoNanny NannyService");
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": octonanny whitelist err " + t);
+        }
+
+        // 2. Fix Rear-Seat Care Brightness (Y1.c.E write + Y1.c.m readback) — standard 0..100% <-> 0.0..1.0 / 0..255 scale
+        try {
+            Class<?> y1c = XposedHelpers.findClassIfExists("Y1.c", lpparam.classLoader);
+            if (y1c != null) {
+                XposedHelpers.findAndHookMethod(y1c, "E",
+                        DisplayManager.class, int.class, Context.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    DisplayManager dm = (DisplayManager) param.args[0];
+                                    int pct = (Integer) param.args[1];
+                                    Context ctx = (Context) param.args[2];
+                                    if (ctx == null) return;
+                                    applyStandardBrightness(dm, pct, ctx);
+                                    param.setResult(null);
+                                } catch (Throwable t) {
+                                    Log.e(TAG, "OctoPadCare brightness hook err", t);
+                                }
+                            }
+                        });
+                XposedHelpers.findAndHookMethod(y1c, "m", Context.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Context ctx = (Context) param.args[0];
+                            if (ctx == null) return;
+                            param.setResult(getStandardBrightnessPct(ctx));
+                        } catch (Throwable t) {
+                            Log.w(TAG, "OctoPadCare brightness readback err", t);
+                        }
+                    }
+                });
+                Log.i(TAG, "OctoPadCare: hooked Y1.c.E & Y1.c.m for real 0-100% brightness control");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": octonanny brightness hook err " + t);
+        }
+
+        // 3. Implement real Rear-Seat Care Touch Freeze (child lock) on L0.b & L0.a
+        try {
+            Class<?> l0a = XposedHelpers.findClassIfExists("L0.a", lpparam.classLoader);
+            if (l0a != null) {
+                XposedBridge.hookAllConstructors(l0a, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args != null && param.args.length > 0 && param.args[0] instanceof Context) {
+                                ensureOctoTestReceiver(((Context) param.args[0]).getApplicationContext());
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+
+                // Intercept outbound JSON to report accurate padScreenFreeze ("1"/"0") and padBrightness (0-100%)
+                XposedHelpers.findAndHookMethod(l0a, "e", String.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            String json = (String) param.args[0];
+                            if (json != null && (json.contains("padScreenFreeze") || json.contains("padBrightness"))) {
+                                Context ctx = null;
+                                try {
+                                    Object eCtx = XposedHelpers.getObjectField(param.thisObject, "e");
+                                    if (eCtx instanceof Context) ctx = (Context) eCtx;
+                                } catch (Throwable ignored) {}
+                                JSONObject root = new JSONObject(json);
+                                JSONArray events = root.optJSONArray("events");
+                                if (events != null) {
+                                    boolean modified = false;
+                                    for (int i = 0; i < events.length(); i++) {
+                                        JSONObject ev = events.optJSONObject(i);
+                                        if (ev == null) continue;
+                                        String name = ev.optString("name");
+                                        if ("padScreenFreeze".equals(name)) {
+                                            ev.put("value", sTouchFrozen ? "1" : "0");
+                                            modified = true;
+                                        } else if ("padBrightness".equals(name) && ctx != null) {
+                                            ev.put("value", String.valueOf(getStandardBrightnessPct(ctx)));
+                                            modified = true;
+                                        }
+                                    }
+                                    if (modified) {
+                                        String out = root.toString();
+                                        param.args[0] = out;
+                                        Log.i(TAG, "OctoPadCare: outbound patched=" + out);
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "OctoPadCare: patch outbound JSON err", t);
+                        }
+                    }
+                });
+            }
+
+            Class<?> l0b = XposedHelpers.findClassIfExists("L0.b", lpparam.classLoader);
+            if (l0b != null) {
+                // Intercept inbound padcare commands for padScreenFreeze
+                XposedBridge.hookAllMethods(l0b, "a", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.args == null || param.args.length < 1 || param.args[0] == null) return;
+                            Object pdu = param.args[0];
+                            Boolean hasData = (Boolean) XposedHelpers.callMethod(pdu, "hasData");
+                            if (hasData == null || !hasData) return;
+                            Object any = XposedHelpers.callMethod(pdu, "getData");
+                            Class<?> anyUtils = XposedHelpers.findClassIfExists("com.flyme.link.protocol.AnyUtils", lpparam.classLoader);
+                            if (anyUtils == null) return;
+                            Object proto = XposedHelpers.callStaticMethod(anyUtils, "unpack", any);
+                            if (proto == null) return;
+                            Object bean = XposedHelpers.getObjectField(proto, "padCardBean");
+                            if (bean == null) return;
+                            byte[] valueBytes = (byte[]) XposedHelpers.getObjectField(bean, "value");
+                            if (valueBytes == null) return;
+                            String raw = new String(valueBytes, "UTF-8");
+                            if (!raw.contains("padScreenFreeze")) return;
+
+                            Object transferSvc = XposedHelpers.getObjectField(param.thisObject, "a");
+                            Context ctx = (transferSvc instanceof Context) ? ((Context) transferSvc).getApplicationContext() : null;
+                            if (ctx == null) return;
+
+                            JSONObject obj = new JSONObject(raw);
+                            JSONArray events = obj.optJSONArray("events");
+                            if (events != null) {
+                                for (int i = 0; i < events.length(); i++) {
+                                    JSONObject ev = events.optJSONObject(i);
+                                    if (ev != null && "padScreenFreeze".equals(ev.optString("name"))) {
+                                        boolean freeze = "1".equals(ev.optString("value"));
+                                        Log.i(TAG, "OctoPadCare: inbound padScreenFreeze -> " + freeze);
+                                        applyTouchFreeze(ctx, freeze, false);
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "OctoPadCare: inbound padScreenFreeze err", t);
+                        }
+                    }
+                });
+
+                // Auto-unlock on car disconnect
+                XposedHelpers.findAndHookMethod(l0b, "onStateChanged", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            boolean connected = (Boolean) param.args[0];
+                            if (!connected && sTouchFrozen) {
+                                Object transferSvc = XposedHelpers.getObjectField(param.thisObject, "a");
+                                Context ctx = (transferSvc instanceof Context) ? ((Context) transferSvc).getApplicationContext() : null;
+                                Log.i(TAG, "OctoPadCare: car disconnected, releasing touch freeze");
+                                applyTouchFreeze(ctx, false, false);
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "OctoPadCare: onStateChanged unlock err", t);
+                        }
+                    }
+                });
+                Log.i(TAG, "OctoPadCare: hooked L0.b & L0.a for real touch freeze (child lock)");
+            }
+
+            // Also ensure receiver registered when TransferService starts
+            Class<?> tsCls = XposedHelpers.findClassIfExists("com.flyme.octonanny.link.TransferService", lpparam.classLoader);
+            if (tsCls != null) {
+                XposedHelpers.findAndHookMethod(tsCls, "onCreate", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            if (param.thisObject instanceof Context) {
+                                ensureOctoTestReceiver(((Context) param.thisObject).getApplicationContext());
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": octonanny touchFreeze hook err " + t);
+        }
+    }
+
+    private static int getStandardBrightnessPct(Context ctx) {
+        try {
+            DisplayManager dm = (DisplayManager) ctx.getSystemService(Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                Method getBr = DisplayManager.class.getMethod("getBrightness", int.class);
+                Object val = getBr.invoke(dm, 0);
+                if (val instanceof Float) {
+                    float f = (Float) val;
+                    if (!Float.isNaN(f) && f >= 0.0f && f <= 1.0f) {
+                        return Math.max(0, Math.min(100, Math.round(f * 100.0f)));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            int br = Settings.System.getInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+            return Math.max(0, Math.min(100, Math.round(br * 100.0f / 255.0f)));
+        } catch (Throwable ignored) {}
+        return 50;
+    }
+
+    private static void applyStandardBrightness(DisplayManager dm, int pctRaw, Context ctx) {
+        int pct = Math.max(0, Math.min(100, pctRaw));
+        // Android 13 BrightnessSynchronizer maps Settings.System.SCREEN_BRIGHTNESS on 0..255 <-> 0.0..1.0
+        int brInt = (pct <= 0) ? 1 : Math.max(1, Math.min(255, Math.round(pct * 255.0f / 100.0f)));
+        float brFloat = Math.max(0.006f, Math.min(1.0f, (float) pct / 100.0f));
+
+        try {
+            ContentResolver cr = ctx.getContentResolver();
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+        } catch (Throwable t) {
+            Log.w(TAG, "OctoPadCare: set manual brightness mode err", t);
+        }
+
+        boolean dmSetOk = false;
+        if (dm != null) {
+            int displayId = 0;
+            try {
+                Object d = XposedHelpers.callMethod(ctx, "getDisplayId");
+                if (d instanceof Integer) displayId = (Integer) d;
+            } catch (Throwable ignored) {}
+            try {
+                Method setBr = DisplayManager.class.getMethod("setBrightness", int.class, float.class);
+                setBr.invoke(dm, displayId, brFloat);
+                dmSetOk = true;
+            } catch (Throwable t) {
+                try {
+                    Method setTmp = DisplayManager.class.getMethod("setTemporaryBrightness", int.class, float.class);
+                    setTmp.invoke(dm, displayId, brFloat);
+                } catch (Throwable ignored) {}
+            }
+        }
+        if (!dmSetOk) {
+            try {
+                Settings.System.putInt(ctx.getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, brInt);
+            } catch (Throwable t) {
+                Log.w(TAG, "OctoPadCare: write screen_brightness err", t);
+            }
+        }
+        Log.i(TAG, "OctoPadCare: applyStandardBrightness pct=" + pct + " -> float=" + brFloat + " (int255=" + brInt + ", dmSetOk=" + dmSetOk + ")");
+    }
+
+    private static void applyTouchFreeze(final Context ctx, final boolean freeze, final boolean notifyCar) {
+        sTouchFrozen = freeze;
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (freeze) {
+                        if (ctx == null) return;
+                        if (sFreezeOverlay != null) {
+                            Log.i(TAG, "OctoPadCare: touch freeze overlay already active");
+                            return;
+                        }
+                        WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+                        if (wm == null) return;
+                        sFreezeWm = wm;
+                        sFreezeOverlay = buildFreezeOverlayView(ctx);
+
+                        int flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                | WindowManager.LayoutParams.FLAG_FULLSCREEN;
+                        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                                WindowManager.LayoutParams.MATCH_PARENT,
+                                WindowManager.LayoutParams.MATCH_PARENT,
+                                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                                flags,
+                                PixelFormat.TRANSLUCENT);
+                        lp.gravity = Gravity.TOP | Gravity.START;
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                        lp.setTitle("OctoPadCareTouchFreeze");
+
+                        wm.addView(sFreezeOverlay, lp);
+                        Log.i(TAG, "OctoPadCare: touch freeze overlay SHOWN");
+                    } else {
+                        if (sFreezeOverlay != null && sFreezeWm != null) {
+                            try {
+                                sFreezeWm.removeViewImmediate(sFreezeOverlay);
+                            } catch (Throwable t) {
+                                try { sFreezeWm.removeView(sFreezeOverlay); } catch (Throwable ignored) {}
+                            }
+                            sFreezeOverlay = null;
+                            Log.i(TAG, "OctoPadCare: touch freeze overlay REMOVED");
+                        }
+                        if (notifyCar && ctx != null && sOctoClassLoader != null) {
+                            try {
+                                Class<?> l0a = XposedHelpers.findClassIfExists("L0.a", sOctoClassLoader);
+                                if (l0a != null) {
+                                    Object inst = XposedHelpers.callStaticMethod(l0a, "a", ctx);
+                                    if (inst != null) {
+                                        XposedHelpers.callMethod(inst, "b", "padScreenFreeze");
+                                    }
+                                }
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                } catch (Throwable t) {
+                    Log.e(TAG, "OctoPadCare: applyTouchFreeze(" + freeze + ") err", t);
+                    if (freeze) {
+                        sTouchFrozen = false;
+                        sFreezeOverlay = null;
+                    }
+                }
+            }
+        });
+    }
+
+    private static View buildFreezeOverlayView(final Context ctx) {
+        final float density = ctx.getResources().getDisplayMetrics().density;
+        final int dp16 = Math.round(16 * density);
+        final int dp24 = Math.round(24 * density);
+        final int dp48 = Math.round(48 * density);
+
+        FrameLayout root = new FrameLayout(ctx) {
+            @Override
+            public boolean dispatchKeyEvent(KeyEvent event) {
+                // Consume BACK so kids cannot dismiss the lock overlay accidentally
+                if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                    return true;
+                }
+                return super.dispatchKeyEvent(event);
+            }
+        };
+        root.setBackgroundColor(0x4D060A14);
+        root.setClickable(true);
+        root.setFocusable(true);
+        root.setFocusableInTouchMode(true);
+        root.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                return true; // swallow all touches across entire screen
+            }
+        });
+
+        LinearLayout pill = new LinearLayout(ctx);
+        pill.setOrientation(LinearLayout.VERTICAL);
+        pill.setGravity(Gravity.CENTER_HORIZONTAL);
+        pill.setPadding(dp24, dp16, dp24, dp16);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xE0111827);
+        bg.setCornerRadius(24 * density);
+        bg.setStroke(Math.max(1, Math.round(1.5f * density)), 0x9938BDF8);
+        pill.setBackground(bg);
+
+        TextView title = new TextView(ctx);
+        title.setText("后排关怀 · 屏幕触控已锁定");
+        title.setTextColor(Color.WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        title.setGravity(Gravity.CENTER);
+        pill.addView(title);
+
+        final TextView sub = new TextView(ctx);
+        sub.setText("可由车机端一键解锁  ·  长按此卡片 3 秒应急解锁");
+        sub.setTextColor(0xFF94A3B8);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, Math.round(6 * density), 0, 0);
+        pill.addView(sub);
+
+        // 3-second long-press emergency unlock hatch on the pill itself
+        final Handler unlockHandler = new Handler(Looper.getMainLooper());
+        final Runnable unlockTask = new Runnable() {
+            @Override
+            public void run() {
+                Log.i(TAG, "OctoPadCare: emergency 3s long-press unlock triggered");
+                applyTouchFreeze(ctx.getApplicationContext(), false, true);
+            }
+        };
+        pill.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    sub.setText("继续按住 3 秒即可应急解锁...");
+                    sub.setTextColor(0xFF38BDF8);
+                    unlockHandler.removeCallbacks(unlockTask);
+                    unlockHandler.postDelayed(unlockTask, 3000L);
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    unlockHandler.removeCallbacks(unlockTask);
+                    sub.setText("可由车机端一键解锁  ·  长按此卡片 3 秒应急解锁");
+                    sub.setTextColor(0xFF94A3B8);
+                }
+                return true;
+            }
+        });
+
+        FrameLayout.LayoutParams pillLp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        pillLp.topMargin = dp48;
+        root.addView(pill, pillLp);
+
+        return root;
+    }
+
+    private static void ensureOctoTestReceiver(final Context appCtx) {
+        if (appCtx == null || !sOctoTestRxRegistered.compareAndSet(false, true)) return;
+        try {
+            BroadcastReceiver rx = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    if (intent == null) return;
+                    if (intent.hasExtra("freeze")) {
+                        boolean f = intent.getIntExtra("freeze", 0) != 0;
+                        Log.i(TAG, "OctoPadCare TEST_PADCARE freeze=" + f);
+                        applyTouchFreeze(appCtx, f, false);
+                    }
+                    if (intent.hasExtra("brightness")) {
+                        int pct = intent.getIntExtra("brightness", -1);
+                        if (pct >= 0 && sOctoClassLoader != null) {
+                            Log.i(TAG, "OctoPadCare TEST_PADCARE brightness=" + pct);
+                            DisplayManager dm = (DisplayManager) appCtx.getSystemService(Context.DISPLAY_SERVICE);
+                            Class<?> y1c = XposedHelpers.findClassIfExists("Y1.c", sOctoClassLoader);
+                            if (y1c != null) {
+                                XposedHelpers.callStaticMethod(y1c, "E", dm, pct, appCtx);
+                            }
+                        }
+                    }
+                    if (intent.getBooleanExtra("report", false) && sOctoClassLoader != null) {
+                        try {
+                            Class<?> l0a = XposedHelpers.findClassIfExists("L0.a", sOctoClassLoader);
+                            if (l0a != null) {
+                                Object inst = XposedHelpers.callStaticMethod(l0a, "a", appCtx);
+                                if (inst != null) {
+                                    XposedHelpers.callMethod(inst, "b", "all");
+                                }
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "OctoPadCare TEST_PADCARE report err", t);
+                        }
+                    }
+                }
+            };
+            IntentFilter filter = new IntentFilter("com.flyme.linkcompat.TEST_PADCARE");
+            appCtx.registerReceiver(rx, filter, "com.flyme.octonanny.permission.BIND_NANNY_SERVICE",
+                    null, Context.RECEIVER_EXPORTED);
+            Log.i(TAG, "OctoPadCare: registered TEST_PADCARE receiver");
+        } catch (Throwable t) {
+            sOctoTestRxRegistered.set(false);
+            Log.w(TAG, "OctoPadCare: register TEST_PADCARE err", t);
+        }
+    }
+
+    // ==================== AutoCast: Real PlatformUtils Task Monitoring & Moving ====================
+
+    private static void hookAutoCastPlatformUtils(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> puCls = XposedHelpers.findClassIfExists("com.flyme.auto.cast.platform.PlatformUtils", lpparam.classLoader);
+            if (puCls == null) return;
+
+            XposedBridge.hookAllMethods(puCls, "registerTaskStackListener", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object listener = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        if (listener == null) return;
+                        List<Object> list = (List<Object>) XposedHelpers.getObjectField(param.thisObject, "mPlatformTaskListener");
+                        if (list != null && !list.contains(listener)) {
+                            list.add(listener);
+                        }
+                        if (!sCastTaskStackRegistered) {
+                            Object tsl = XposedHelpers.getObjectField(param.thisObject, "mTaskStackListener");
+                            if (tsl != null) {
+                                Object atmSvc = getActivityTaskManagerService(lpparam.classLoader);
+                                if (atmSvc != null) {
+                                    XposedHelpers.callMethod(atmSvc, "registerTaskStackListener", tsl);
+                                    sCastTaskStackRegistered = true;
+                                    Log.i(TAG, "AutoCast: registered real TaskStackListener with ActivityTaskManager");
+                                }
+                            }
+                        }
+                        param.setResult(null);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "AutoCast: registerTaskStackListener err", t);
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(puCls, "unregisterTaskStackListener", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        Object listener = (param.args != null && param.args.length > 0) ? param.args[0] : null;
+                        List<Object> list = (List<Object>) XposedHelpers.getObjectField(param.thisObject, "mPlatformTaskListener");
+                        if (list != null && listener != null) {
+                            list.remove(listener);
+                        }
+                        if (sCastTaskStackRegistered && (list == null || list.isEmpty())) {
+                            Object tsl = XposedHelpers.getObjectField(param.thisObject, "mTaskStackListener");
+                            Object atmSvc = getActivityTaskManagerService(lpparam.classLoader);
+                            if (tsl != null && atmSvc != null) {
+                                XposedHelpers.callMethod(atmSvc, "unregisterTaskStackListener", tsl);
+                                sCastTaskStackRegistered = false;
+                                Log.i(TAG, "AutoCast: unregistered TaskStackListener");
+                            }
+                        }
+                        param.setResult(null);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "AutoCast: unregisterTaskStackListener err", t);
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(puCls, "moveTaskToDisplay", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args != null && param.args.length >= 3) {
+                            int taskId = (Integer) param.args[1];
+                            int displayId = (Integer) param.args[2];
+                            moveRootTaskToDisplay(lpparam.classLoader, taskId, displayId);
+                            param.setResult(null);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "AutoCast: moveTaskToDisplay err", t);
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(puCls, "geTaskInfos", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        int[] ids = null;
+                        if (param.args != null && param.args.length >= 2 && param.args[1] instanceof int[]) {
+                            ids = (int[]) param.args[1];
+                        }
+                        if (ids != null && ids.length > 0 && param.getResult() instanceof List) {
+                            param.setResult(filterTasksByIds((List<?>) param.getResult(), ids));
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+
+            Log.i(TAG, "AutoCast: hooked PlatformUtils (TaskStackListener + moveTaskToDisplay + geTaskInfos)");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookAutoCastPlatformUtils err " + t);
+        }
+    }
+
+    // ==================== LauncherFlow / VirtualDevice: Real WindowManagerExt ====================
+
+    private static void hookWindowManagerExt(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> wmExt = XposedHelpers.findClassIfExists("flyme.view.WindowManagerExt", lpparam.classLoader);
+            if (wmExt == null) return;
+
+            XposedBridge.hookAllMethods(wmExt, "moveTaskToDisplay", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args != null && param.args.length >= 2) {
+                            int taskId = (Integer) param.args[0];
+                            int displayId = (Integer) param.args[1];
+                            moveRootTaskToDisplay(lpparam.classLoader, taskId, displayId);
+                            param.setResult(null);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(TAG, "WindowManagerExt: moveTaskToDisplay err", t);
+                    }
+                }
+            });
+
+            XposedBridge.hookAllMethods(wmExt, "geTaskInfos", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args != null && param.args.length >= 1 && param.args[0] instanceof int[]
+                                && param.getResult() instanceof List) {
+                            int[] ids = (int[]) param.args[0];
+                            if (ids.length > 0) {
+                                param.setResult(filterTasksByIds((List<?>) param.getResult(), ids));
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+
+            Log.i(TAG, "WindowManagerExt: hooked moveTaskToDisplay & geTaskInfos for " + lpparam.packageName);
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookWindowManagerExt err " + t);
+        }
+    }
+
+    // ==================== FlymeLauncher (CoPadDeck): BaseLinkApi Auto-Heal on StarryNet Restart ====================
+
+    private static void hookFlymeLauncherBaseLink(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> baseLink = XposedHelpers.findClassIfExists(
+                    "com.flyme.pad.baselink.link.api.BaseLinkApi", lpparam.classLoader);
+            if (baseLink == null) return;
+
+            // Reset isInstalled when installListener fires again after StarryNet restart
+            for (Method m : baseLink.getDeclaredMethods()) {
+                if (m.getName().contains("installListener") && m.getParameterTypes().length == 1
+                        && m.getParameterTypes()[0] == baseLink) {
+                    XposedBridge.hookMethod(m, new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam param) {
+                            try {
+                                Object self = param.args[0];
+                                if (self != null && XposedHelpers.getBooleanField(self, "isInstalled")) {
+                                    XposedHelpers.setBooleanField(self, "isInstalled", false);
+                                    XposedHelpers.setBooleanField(self, "isRegisterMessageSuccess", false);
+                                    Log.i(TAG, "CoPadDeck: reset BaseLinkApi state for StarryNet reconnect re-registration");
+                                }
+                            } catch (Throwable t) {
+                                Log.w(TAG, "CoPadDeck: BaseLinkApi reset err", t);
+                            }
+                        }
+                    });
+                    Log.i(TAG, "CoPadDeck: hooked BaseLinkApi." + m.getName());
+                    break;
+                }
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookFlymeLauncherBaseLink err " + t);
+        }
+    }
+
+    private static Object getActivityTaskManagerService(ClassLoader cl) {
+        try {
+            Class<?> atm = XposedHelpers.findClassIfExists("android.app.ActivityTaskManager", cl);
+            if (atm != null) {
+                return XposedHelpers.callStaticMethod(atm, "getService");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "getActivityTaskManagerService err", t);
+        }
+        return null;
+    }
+
+    private static void moveRootTaskToDisplay(ClassLoader cl, int taskId, int displayId) {
+        try {
+            Object svc = getActivityTaskManagerService(cl);
+            if (svc != null) {
+                XposedHelpers.callMethod(svc, "moveRootTaskToDisplay", taskId, displayId);
+                Log.i(TAG, "moveRootTaskToDisplay taskId=" + taskId + " -> displayId=" + displayId);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "moveRootTaskToDisplay(" + taskId + "," + displayId + ") err", t);
+        }
+    }
+
+    private static List<ActivityManager.RunningTaskInfo> filterTasksByIds(List<?> all, int[] ids) {
+        List<ActivityManager.RunningTaskInfo> out = new ArrayList<>();
+        if (all == null || ids == null) return out;
+        for (Object o : all) {
+            if (!(o instanceof ActivityManager.RunningTaskInfo)) continue;
+            ActivityManager.RunningTaskInfo ti = (ActivityManager.RunningTaskInfo) o;
+            for (int id : ids) {
+                if (ti.taskId == id) {
+                    out.add(ti);
+                    break;
+                }
+            }
+        }
+        return out;
+    }
+
+    // ==================== StarryNet UIBC Touch Diagnostics ====================
+
+    private static void hookStarryTouchDiag(XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> gCls = XposedHelpers.findClassIfExists("mb.g", lpparam.classLoader);
+            if (gCls != null) {
+                XposedBridge.hookAllMethods(gCls, "L0", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            int did = (Integer) param.args[0];
+                            int cnt = (Integer) param.args[1];
+                            MotionEvent.PointerProperties[] pp = (MotionEvent.PointerProperties[]) param.args[2];
+                            MotionEvent.PointerCoords[] pc = (MotionEvent.PointerCoords[]) param.args[3];
+                            int act = (Integer) param.args[4];
+                            if (act == 0 || act == 1 || act == 3 || (act & 0xff) == 5 || (act & 0xff) == 6) {
+                                StringBuilder sb = new StringBuilder();
+                                sb.append("L0 did=").append(did).append(" act=").append(act).append(" cnt=").append(cnt);
+                                for (int i = 0; i < cnt && i < 3; i++) {
+                                    sb.append(" p").append(i).append("(id=").append(pp[i].id)
+                                      .append(",x=").append(pc[i].x).append(",y=").append(pc[i].y).append(")");
+                                }
+                                Log.i("StarryTouchDiag", sb.toString());
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+                XposedBridge.hookAllMethods(gCls, "H0", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object msg = param.args[0];
+                            int act = (Integer) XposedHelpers.callMethod(msg, "getAction");
+                            if (act == 0 || act == 1) {
+                                String tag = (String) XposedHelpers.callMethod(msg, "getTag");
+                                int w = (Integer) XposedHelpers.callMethod(msg, "getWidth");
+                                int h = (Integer) XposedHelpers.callMethod(msg, "getHeight");
+                                List<?> list = (List<?>) XposedHelpers.callMethod(msg, "getTrackInfosList");
+                                String p0 = "";
+                                if (list != null && !list.isEmpty()) {
+                                    Object t0 = list.get(0);
+                                    p0 = " raw=(" + XposedHelpers.callMethod(t0, "getX") + "," + XposedHelpers.callMethod(t0, "getY") + ",tid=" + XposedHelpers.callMethod(t0, "getTrackId") + ")";
+                                }
+                                Log.i("StarryTouchDiag", "H0 tag=" + tag + " act=" + act + " wh=" + w + "x" + h + " n=" + (list == null ? 0 : list.size()) + p0);
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+            Class<?> fCls = XposedHelpers.findClassIfExists("mb.f", lpparam.classLoader);
+            if (fCls != null) {
+                XposedBridge.hookAllMethods(fCls, "e", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        try {
+                            Object ev = param.args[0];
+                            if (ev instanceof MotionEvent) {
+                                MotionEvent me = (MotionEvent) ev;
+                                int act = me.getActionMasked();
+                                if (act == 0 || act == 1 || act == 3) {
+                                    Object did = XposedHelpers.callMethod(me, "getDisplayId");
+                                    Log.i("StarryTouchDiag", "inject MotionEvent did=" + did
+                                            + " act=" + act + " x=" + me.getX() + " y=" + me.getY()
+                                            + " cnt=" + me.getPointerCount() + " src=0x" + Integer.toHexString(me.getSource())
+                                            + " dt=" + me.getDownTime() + " et=" + me.getEventTime()
+                                            + " res=" + param.getResult());
+                                }
+                            }
+                        } catch (Throwable ignored) {}
+                    }
+                });
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookStarryTouchDiag err " + t);
+        }
+    }
+
+    @Override
+    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
+        if (lpparam == null || lpparam.packageName == null) return;
+        if (ALLOWED_PKGS.contains(lpparam.packageName)) {
+            spoofCoPadIdentity(lpparam);
+            return;
+        }
+        if (!"android".equals(lpparam.packageName)) return;
+        XposedBridge.log(TAG + ": loaded in system_server");
+        Log.i(TAG, "Loaded in system_server");
+
+        Class<?> permImpl = XposedHelpers.findClassIfExists(
+                "com.android.server.pm.permission.PermissionManagerServiceImpl", lpparam.classLoader);
+        if (permImpl != null) {
+            XposedBridge.hookAllMethods(permImpl, "shouldGrantPermissionBySignature", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length >= 1 && isAllowedPackage(param.args[0])) {
+                        param.setResult(Boolean.TRUE);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": hooked PermissionManagerServiceImpl#shouldGrantPermissionBySignature");
+        } else {
+            XposedBridge.log(TAG + ": PermissionManagerServiceImpl not found!");
+        }
+
+        Class<?> permStub = XposedHelpers.findClassIfExists(
+                "com.android.server.pm.permission.PermissionManagerServiceStub", lpparam.classLoader);
+        if (permStub != null) {
+            XposedBridge.hookAllMethods(permStub, "isTrustedSystemSignature", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    if (param.args != null && param.args.length >= 2
+                            && param.args[0] instanceof Signature[]
+                            && param.args[1] instanceof String
+                            && ALLOWED_PKGS.contains(param.args[1])
+                            && hasAllowedSignature((Signature[]) param.args[0])) {
+                        param.setResult(Boolean.TRUE);
+                    }
+                }
+            });
+            XposedBridge.log(TAG + ": hooked PermissionManagerServiceStub#isTrustedSystemSignature");
+        }
+    }
+}

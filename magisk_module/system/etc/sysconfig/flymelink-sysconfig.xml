@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<config>
+    <allow-in-power-save package="com.upuphone.starrynet" />
+    <allow-in-power-save package="com.flyme.linkUnion" />
+    <allow-in-power-save package="com.flyme.auto.launcherflow" />
+    <allow-in-power-save package="com.flyme.auto.cast" />
+    <allow-in-power-save package="com.flyme.virtualdevice" />
+    <allow-in-power-save package="com.flyme.linkcompat.keeper" />
+    <allow-in-power-save package="com.meizu.alphame" />
+    <allow-in-power-save package="com.flyme.octonanny" />
+    <allow-in-power-save package="com.meizu.flyme.launcher" />
+
+    <allow-in-data-usage-save package="com.upuphone.starrynet" />
+    <allow-in-data-usage-save package="com.flyme.linkUnion" />
+    <allow-in-data-usage-save package="com.flyme.auto.launcherflow" />
+    <allow-in-data-usage-save package="com.flyme.auto.cast" />
+    <allow-in-data-usage-save package="com.flyme.virtualdevice" />
+    <allow-in-data-usage-save package="com.flyme.linkcompat.keeper" />
+    <allow-in-data-usage-save package="com.meizu.flyme.launcher" />
+
+    <hidden-api-whitelisted-app package="com.upuphone.starrynet" />
+    <hidden-api-whitelisted-app package="com.flyme.linkUnion" />
+    <hidden-api-whitelisted-app package="com.flyme.auto.launcherflow" />
+    <hidden-api-whitelisted-app package="com.flyme.auto.cast" />
+    <hidden-api-whitelisted-app package="com.flyme.virtualdevice" />
+    <hidden-api-whitelisted-app package="com.flyme.linkcompat.keeper" />
+    <hidden-api-whitelisted-app package="com.meizu.alphame" />
+    <hidden-api-whitelisted-app package="com.flyme.octonanny" />
+    <hidden-api-whitelisted-app package="com.flyme.systemuitools" />
+    <hidden-api-whitelisted-app package="com.meizu.flyme.launcher" />
+</config>

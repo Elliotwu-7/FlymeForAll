@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.flyme.linkcompat"
+    android:versionCode="7"
+    android:versionName="7.0">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33" />
+    <application android:label="FlymeLinkCompat">
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription" android:value="Grant FlymeLink signature permissions for unified-signed port" />
+        <meta-data android:name="xposedminversion" android:value="93" />
+        <meta-data android:name="xposedscope" android:resource="@array/xposed_scope" />
+    </application>
+</manifest>

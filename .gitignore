@@ -1,0 +1,43 @@
+# Private signing keys & certificates (NEVER commit!)
+keys/
+*.pk8
+*.jks
+*.keystore
+*.p12
+*.pem
+*.crt
+
+# Raw OEM dumps, working scratch directories, and build artifacts
+analysis/
+work/
+downloads/
+patched_apks/
+artifacts/
+dist/
+
+# Legacy experimental directories
+app/
+test/
+tools/
+
+# Build intermediates
+copad_deck/cfg/
+*/build/
+*/cls/
+flyme_shim/classes/
+flyme_shim/out/
+flyme_shim/*.dex
+*.apk
+*.idsig
+*.dex
+*.class
+*.zip
+*.tar
+*.tar.gz
+
+# OS / Editor clutter
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.log

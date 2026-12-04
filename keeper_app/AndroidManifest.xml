@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.flyme.linkcompat.keeper"
+    android:versionCode="9"
+    android:versionName="9.0">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.INTERACT_ACROSS_USERS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.ADD_TRUSTED_DISPLAY" />
+    <uses-permission android:name="android.permission.CAPTURE_VIDEO_OUTPUT" />
+    <uses-permission android:name="android.permission.CAPTURE_SECURE_VIDEO_OUTPUT" />
+    <uses-permission android:name="android.permission.INJECT_EVENTS" />
+    <uses-permission android:name="android.permission.MANAGE_ACTIVITY_TASKS" />
+    <uses-permission android:name="android.permission.START_ACTIVITIES_FROM_BACKGROUND" />
+    <uses-permission android:name="android.permission.INTERNAL_SYSTEM_WINDOW" />
+    <uses-permission android:name="android.permission.WHITELIST_RESTRICTED_PERMISSIONS" />
+    <uses-permission android:name="android.permission.GRANT_RUNTIME_PERMISSIONS" />
+    <uses-permission android:name="com.meizu.permission.FLYME_LINK_UNION" />
+    <uses-permission android:name="com.meizu.permission.FLYME_LINK_LAUNCHER" />
+    <uses-permission android:name="com.flyme.octonanny.permission.BIND_NANNY_SERVICE" />
+    <application
+        android:name="com.flyme.linkcompat.keeper.KeeperApp"
+        android:icon="@drawable/ic_car_control"
+        android:label="领克车控"
+        android:persistent="true">
+        <activity
+            android:name="com.flyme.linkcompat.keeper.CarControlLauncherActivity"
+            android:exported="true"
+            android:label="领克车控"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CarControlWidgetProvider"
+            android:exported="true"
+            android:label="领克车控（紧凑版）">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_control_widget_info" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CoPadDeckBarWidgetProvider"
+            android:exported="true"
+            android:label="Co Pad 四合一控车栏">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.COPAD_WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/copad_deck_bar_widget_info" />
+            <meta-data
+                android:name="miuiWidget"
+                android:value="true" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CoPadNaviWidgetProvider"
+            android:exported="true"
+            android:label="Co Pad 地图导航">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.COPAD_WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/copad_navi_widget_info" />
+            <meta-data
+                android:name="miuiWidget"
+                android:value="true" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CoPadMusicWidgetProvider"
+            android:exported="true"
+            android:label="Co Pad 车机音乐">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.COPAD_WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/copad_music_widget_info" />
+            <meta-data
+                android:name="miuiWidget"
+                android:value="true" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CoPadHvacWidgetProvider"
+            android:exported="true"
+            android:label="Co Pad 空调">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.COPAD_WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/copad_hvac_widget_info" />
+            <meta-data
+                android:name="miuiWidget"
+                android:value="true" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.CoPadSeatWidgetProvider"
+            android:exported="true"
+            android:label="Co Pad 座椅">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.flyme.linkcompat.keeper.COPAD_WIDGET_ACTION" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/copad_seat_widget_info" />
+            <meta-data
+                android:name="miuiWidget"
+                android:value="true" />
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.EcoStateReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.flyme.linkcompat.keeper.ACTION_ECO_STATE" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name="com.flyme.linkcompat.keeper.DiagReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.flyme.linkcompat.keeper.DIAG" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="xposed_scope">
+        <item>android</item>
+        <item>com.upuphone.starrynet</item>
+        <item>com.flyme.linkUnion</item>
+        <item>com.flyme.auto.launcherflow</item>
+        <item>com.flyme.auto.cast</item>
+        <item>com.flyme.virtualdevice</item>
+        <item>com.flyme.octonanny</item>
+        <item>com.meizu.alphame</item>
+        <item>com.flyme.linkcompat.keeper</item>
+        <item>com.meizu.dataservice</item>
+        <item>com.meizu.mzsyncservice</item>
+        <item>com.flyme.netadmin</item>
+        <item>com.meizu.flyme.launcher</item>
+    </string-array>
+</resources>

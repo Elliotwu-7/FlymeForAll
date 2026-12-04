@@ -1,0 +1,7 @@
+ro.product.flyme.model=T0743
+ro.meizu.product.model=T0743
+ro.vendor.meizu.product.model=T0743
+ro.build.flyme.version=10
+ro.flyme.version.id=Flyme 10.0.0.3APad
+ro.flyme.published=true
+persist.sys.meizu.region=cn
