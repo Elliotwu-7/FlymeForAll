@@ -11,7 +11,11 @@ import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.display.DisplayManager;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.net.MacAddress;
 import android.net.wifi.WifiManager;
+import android.net.wifi.p2p.WifiP2pConfig;
 import android.net.wifi.p2p.WifiP2pDevice;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pManager;
@@ -114,6 +118,10 @@ public class PermHook implements IXposedHookLoadPackage {
     private static WifiManager.WifiLock sStarryWifiLock = null;
     private static volatile long sP2pConnectingSinceMs = 0L;
 
+    // Scoped system-app privilege elevation for pd.j.c() (only mb.f UIBC & gd.f AudioRecord)
+    private static final ThreadLocal<Boolean> sAllowSysAppPrivilege = new ThreadLocal<>();
+    private static final ThreadLocal<Object> sCurrentAudioSource = new ThreadLocal<>();
+
     // AutoCast TaskStackListener registration state (per-process in com.flyme.auto.cast)
     private static volatile boolean sCastTaskStackRegistered = false;
 
@@ -208,6 +216,7 @@ public class PermHook implements IXposedHookLoadPackage {
             hookOctoNanny(lpparam);
         } else if ("com.upuphone.starrynet".equals(lpparam.packageName)) {
             hookStarryP2pStability(lpparam);
+            hookStarryUibcAndAudio(lpparam);
             hookStarryTouchDiag(lpparam);
         } else if ("com.flyme.auto.cast".equals(lpparam.packageName)) {
             hookAutoCastPlatformUtils(lpparam);
@@ -294,13 +303,15 @@ public class PermHook implements IXposedHookLoadPackage {
                     }
                 });
 
-                // Intercept outbound JSON to report accurate padScreenFreeze ("1"/"0") and padBrightness (0-100%)
+                // Intercept outbound JSON to report accurate padScreenFreeze ("1"/"0"), padBrightness (0-100%), and padSound (0-100%)
                 XposedHelpers.findAndHookMethod(l0a, "e", String.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         try {
                             String json = (String) param.args[0];
-                            if (json != null && (json.contains("padScreenFreeze") || json.contains("padBrightness"))) {
+                            if (json != null && (json.contains("padScreenFreeze")
+                                    || json.contains("padBrightness")
+                                    || json.contains("padSound"))) {
                                 Context ctx = null;
                                 try {
                                     Object eCtx = XposedHelpers.getObjectField(param.thisObject, "e");
@@ -324,6 +335,18 @@ public class PermHook implements IXposedHookLoadPackage {
                                             reportedBrightnessPct = getStandardBrightnessPct(ctx);
                                             ev.put("value", String.valueOf(reportedBrightnessPct));
                                             modified = true;
+                                        } else if ("padSound".equals(name) && ctx != null) {
+                                            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                                            if (am != null) {
+                                                int maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                                                if (maxVol > 0) {
+                                                    int curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                                                    int soundPct = Math.max(0, Math.min(100, Math.round(curVol * 100.0f / maxVol)));
+                                                    ev.put("value", String.valueOf(soundPct));
+                                                    modified = true;
+                                                }
+                                            }
+                                            onlyBrightnessEvent = false;
                                         } else {
                                             onlyBrightnessEvent = false;
                                         }
@@ -850,39 +873,97 @@ public class PermHook implements IXposedHookLoadPackage {
         }
     }
 
-    // ==================== FlymeLauncher (CoPadDeck): BaseLinkApi Auto-Heal on StarryNet Restart ====================
+    // ==================== FlymeLauncher (CoPadDeck): BaseLinkApi Auto-Heal + AudioCast Policy Fix ====================
+
+    private static boolean readPadAudioPolicyLink(Context ctx) {
+        if (ctx == null) return true;
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(), "pad_audio_policy_link", 1) == 1;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static void syncCoPadDeckAudioCast(final Object activityObj) {
+        if (!(activityObj instanceof Context)) return;
+        try {
+            boolean on = readPadAudioPolicyLink((Context) activityObj);
+            XposedHelpers.setBooleanField(activityObj, "mAudioCast", on);
+            XposedHelpers.callMethod(activityObj, "updateQuickPills");
+        } catch (Throwable t) {
+            Log.w(TAG, "CoPadDeck: syncCoPadDeckAudioCast err", t);
+        }
+    }
 
     private static void hookFlymeLauncherBaseLink(final XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             Class<?> baseLink = XposedHelpers.findClassIfExists(
                     "com.flyme.pad.baselink.link.api.BaseLinkApi", lpparam.classLoader);
-            if (baseLink == null) return;
-
-            // Reset isInstalled when installListener fires again after StarryNet restart
-            for (Method m : baseLink.getDeclaredMethods()) {
-                if (m.getName().contains("installListener") && m.getParameterTypes().length == 1
-                        && m.getParameterTypes()[0] == baseLink) {
-                    XposedBridge.hookMethod(m, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            try {
-                                Object self = param.args[0];
-                                if (self != null && XposedHelpers.getBooleanField(self, "isInstalled")) {
-                                    XposedHelpers.setBooleanField(self, "isInstalled", false);
-                                    XposedHelpers.setBooleanField(self, "isRegisterMessageSuccess", false);
-                                    Log.i(TAG, "CoPadDeck: reset BaseLinkApi state for StarryNet reconnect re-registration");
+            if (baseLink != null) {
+                // Reset isInstalled when installListener fires again after StarryNet restart
+                for (Method m : baseLink.getDeclaredMethods()) {
+                    if (m.getName().contains("installListener") && m.getParameterTypes().length == 1
+                            && m.getParameterTypes()[0] == baseLink) {
+                        XposedBridge.hookMethod(m, new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    Object self = param.args[0];
+                                    if (self != null && XposedHelpers.getBooleanField(self, "isInstalled")) {
+                                        XposedHelpers.setBooleanField(self, "isInstalled", false);
+                                        XposedHelpers.setBooleanField(self, "isRegisterMessageSuccess", false);
+                                        Log.i(TAG, "CoPadDeck: reset BaseLinkApi state for StarryNet reconnect re-registration");
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "CoPadDeck: BaseLinkApi reset err", t);
                                 }
-                            } catch (Throwable t) {
-                                Log.w(TAG, "CoPadDeck: BaseLinkApi reset err", t);
                             }
-                        }
-                    });
-                    Log.i(TAG, "CoPadDeck: hooked BaseLinkApi." + m.getName());
-                    break;
+                        });
+                        Log.i(TAG, "CoPadDeck: hooked BaseLinkApi." + m.getName());
+                        break;
+                    }
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + ": hookFlymeLauncherBaseLink err " + t);
+            XposedBridge.log(TAG + ": hookFlymeLauncherBaseLink BaseLinkApi err " + t);
+        }
+
+        // Hot-patch installed /system/priv-app/FlymeLauncher CoPadDeckActivity audio-cast state
+        try {
+            Class<?> deckCls = XposedHelpers.findClassIfExists(
+                    "com.meizu.flyme.launcher.CoPadDeckActivity", lpparam.classLoader);
+            if (deckCls != null) {
+                XposedHelpers.findAndHookMethod(deckCls, "queryIsDeviceCasting", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (param.thisObject instanceof Context) {
+                            param.setResult(readPadAudioPolicyLink((Context) param.thisObject));
+                        }
+                    }
+                });
+                XposedHelpers.findAndHookMethod(deckCls, "onResume", new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        syncCoPadDeckAudioCast(param.thisObject);
+                    }
+                });
+                XposedHelpers.findAndHookMethod(deckCls, "toggleAudioCast", boolean.class, new XC_MethodHook() {
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        final Object act = param.thisObject;
+                        syncCoPadDeckAudioCast(act);
+                        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                syncCoPadDeckAudioCast(act);
+                            }
+                        }, 250L);
+                    }
+                });
+                Log.i(TAG, "CoPadDeck: hooked CoPadDeckActivity (queryIsDeviceCasting, onResume, toggleAudioCast)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookFlymeLauncherBaseLink CoPadDeckActivity err " + t);
         }
     }
 
@@ -982,6 +1063,50 @@ public class PermHook implements IXposedHookLoadPackage {
         return false;
     }
 
+    private static String safeGetLocalP2pIp(Object gcMgr) {
+        if (gcMgr == null) return null;
+        try {
+            Object v = XposedHelpers.callMethod(gcMgr, "D");
+            return (v instanceof String) ? (String) v : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void bestEffortCancelAndRemoveP2p(Object gcMgr, boolean alsoRemoveGroup) {
+        if (gcMgr == null) return;
+        try {
+            Object p2pMgr = XposedHelpers.getObjectField(gcMgr, "mP2pManager");
+            Object p2pCh = XposedHelpers.getObjectField(gcMgr, "mP2pChannel");
+            if (p2pMgr instanceof WifiP2pManager && p2pCh instanceof WifiP2pManager.Channel) {
+                WifiP2pManager mgr = (WifiP2pManager) p2pMgr;
+                WifiP2pManager.Channel ch = (WifiP2pManager.Channel) p2pCh;
+                try { mgr.cancelConnect(ch, null); } catch (Throwable ignored) {}
+                if (alsoRemoveGroup) {
+                    try { mgr.removeGroup(ch, null); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static Object resolveOuterAfh(Object innerListener, Class<?> afhCls) {
+        if (innerListener == null || afhCls == null) return null;
+        try {
+            Object outer = XposedHelpers.getObjectField(innerListener, "this$0");
+            if (outer != null && afhCls.isInstance(outer)) return outer;
+        } catch (Throwable ignored) {}
+        try {
+            for (Field f : innerListener.getClass().getDeclaredFields()) {
+                if (afhCls.isAssignableFrom(f.getType())) {
+                    f.setAccessible(true);
+                    Object v = f.get(innerListener);
+                    if (v != null) return v;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private static void clearStaleP2pLockBeforeConnect(Object gcMgr, String ssid, ClassLoader cl) {
         if (gcMgr == null || ssid == null) return;
         if (!isStarryHighChannelEmpty(cl)) {
@@ -993,27 +1118,21 @@ public class PermHook implements IXposedHookLoadPackage {
             String curNet = (String) XposedHelpers.getObjectField(gcMgr, "mNetWork");
             boolean connecting = XposedHelpers.getBooleanField(gcMgr, "isConnecting");
 
-            if (peerGoMac != null && ssid.equals(curNet)) {
+            if (peerGoMac != null) {
+                String localIp = safeGetLocalP2pIp(gcMgr);
+                boolean noLocalIp = (localIp == null || localIp.isEmpty());
+                boolean sameSsid = ssid.equals(curNet);
+                // High-speed WS channel is empty: clear stale lock for both diff-SSID / no-IP zombie
+                // and same-SSID-with-IP (so A()/B() enter G()/H() to reuse & rebuild WS via K()).
                 XposedHelpers.setObjectField(gcMgr, "mPeerGoMac", null);
                 XposedHelpers.setObjectField(gcMgr, "mNetWork", null);
                 XposedHelpers.setBooleanField(gcMgr, "isConnecting", false);
                 sP2pConnectingSinceMs = 0L;
-
-                String localIp = null;
-                try {
-                    localIp = (String) XposedHelpers.callMethod(gcMgr, "D");
-                } catch (Throwable ignored) {}
-                if (localIp == null || localIp.isEmpty()) {
-                    try {
-                        Object p2pMgr = XposedHelpers.getObjectField(gcMgr, "mP2pManager");
-                        Object p2pCh = XposedHelpers.getObjectField(gcMgr, "mP2pChannel");
-                        if (p2pMgr instanceof WifiP2pManager && p2pCh instanceof WifiP2pManager.Channel) {
-                            ((WifiP2pManager) p2pMgr).removeGroup((WifiP2pManager.Channel) p2pCh, null);
-                        }
-                    } catch (Throwable ignored) {}
+                if (noLocalIp) {
+                    bestEffortCancelAndRemoveP2p(gcMgr, true);
                 }
-                Log.i(TAG, "StarryP2pGuard: cleared stale same-SSID state before connect ssid="
-                        + ssid + " hadLocalIp=" + (localIp != null && !localIp.isEmpty()));
+                Log.i(TAG, "StarryP2pGuard: cleared stale P2P lock before connect ssid="
+                        + ssid + " prevNet=" + curNet + " sameSsid=" + sameSsid + " hadLocalIp=" + !noLocalIp);
                 return;
             }
 
@@ -1026,6 +1145,7 @@ public class PermHook implements IXposedHookLoadPackage {
                     XposedHelpers.setObjectField(gcMgr, "mPeerGoMac", null);
                     XposedHelpers.setObjectField(gcMgr, "mNetWork", null);
                     sP2pConnectingSinceMs = 0L;
+                    bestEffortCancelAndRemoveP2p(gcMgr, false);
                     Log.i(TAG, "StarryP2pGuard: reset stuck af.h.isConnecting after >35s");
                 }
             } else {
@@ -1036,10 +1156,164 @@ public class PermHook implements IXposedHookLoadPackage {
         }
     }
 
-    private static void hookStarryP2pStability(final XC_LoadPackage.LoadPackageParam lpparam) {
-        // 1. af.h (WiFiP2pGCManager): short-circuit tryShellConnect 38.4s block, break same-SSID deadlock, fix H() inverted isEmpty
+    private static boolean handleP2pGroupInfoInConnect(
+            final Object gcMgr,
+            final ClassLoader cl,
+            final String goIpArg,
+            final String targetSsid,
+            final byte[] identifier,
+            final int port,
+            final int freq,
+            final String passphrase,
+            final String peerMac,
+            final WifiP2pGroup group,
+            final boolean isHPath) {
+        if (gcMgr == null || group == null || targetSsid == null) return false;
+        final String pathTag = isHPath ? "af.h.H" : "af.h.G";
+        String networkName = group.getNetworkName();
+        boolean sameSsid = (networkName != null && networkName.equals(targetSsid));
+        String localIp = safeGetLocalP2pIp(gcMgr);
+        boolean hasLocalIp = (localIp != null && !localIp.isEmpty());
+
+        // Case 1: Same SSID and p2p0 IP is alive -> reuse existing group & rebuild WS via K()
+        if (sameSsid && hasLocalIp) {
+            WifiP2pDevice owner = group.getOwner();
+            if (owner == null) return false;
+            String resolvedGoIp = (goIpArg == null || goIpArg.trim().isEmpty())
+                    ? "192.168.49.1" : goIpArg.trim();
+            XposedHelpers.setObjectField(gcMgr, "mPeerGoMac", owner.deviceAddress);
+            XposedHelpers.setObjectField(gcMgr, "mNetWork", targetSsid);
+            XposedHelpers.setObjectField(gcMgr, "mIdentifier", identifier);
+            XposedHelpers.setIntField(gcMgr, "mPeerPort", port);
+            XposedHelpers.setBooleanField(gcMgr, "isConnecting", false);
+            sP2pConnectingSinceMs = 0L;
+            XposedHelpers.callMethod(gcMgr, "K", port, resolvedGoIp, owner.deviceAddress, localIp);
+            Log.i(TAG, "StarryP2pGuard: " + pathTag + " fixed reuse goIp=" + resolvedGoIp
+                    + " localIp=" + localIp + " owner=" + owner.deviceAddress);
+            return true;
+        }
+
+        // Case 2: Same-SSID zombie group (no p2p0 IP) OR different SSID while high-speed WS channel is empty
+        boolean isZombieSameSsid = sameSsid && !hasLocalIp;
+        boolean isStaleDiffSsid = !sameSsid && isStarryHighChannelEmpty(cl);
+        if (!isZombieSameSsid && !isStaleDiffSsid) {
+            return false;
+        }
+
+        final Object p2pMgrObj = XposedHelpers.getObjectField(gcMgr, "mP2pManager");
+        final Object p2pChObj = XposedHelpers.getObjectField(gcMgr, "mP2pChannel");
+        XposedHelpers.setObjectField(gcMgr, "mPeerGoMac", null);
+        XposedHelpers.setObjectField(gcMgr, "mNetWork", null);
+        XposedHelpers.setBooleanField(gcMgr, "isConnecting", false);
+        sP2pConnectingSinceMs = 0L;
+
+        Log.i(TAG, "StarryP2pGuard: " + pathTag + " tearing down "
+                + (isZombieSameSsid ? "same-SSID zombie group" : "stale diff-SSID group")
+                + " curGroup=" + networkName + " targetSsid=" + targetSsid + " -> reconnect in 450ms");
+
+        if (!(p2pMgrObj instanceof WifiP2pManager) || !(p2pChObj instanceof WifiP2pManager.Channel)) {
+            return true;
+        }
+        final WifiP2pManager p2pMgr = (WifiP2pManager) p2pMgrObj;
+        final WifiP2pManager.Channel p2pCh = (WifiP2pManager.Channel) p2pChObj;
+        try { p2pMgr.cancelConnect(p2pCh, null); } catch (Throwable ignored) {}
+
+        final AtomicBoolean fired = new AtomicBoolean(false);
+        final Runnable scheduleReconnect = new Runnable() {
+            @Override
+            public void run() {
+                if (!fired.compareAndSet(false, true)) return;
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            if (!isStarryHighChannelEmpty(cl)) {
+                                Log.i(TAG, "StarryP2pGuard: " + pathTag + " deferred reconnect skipped (WS already up)");
+                                return;
+                            }
+                            synchronized (gcMgr) {
+                                if (XposedHelpers.getBooleanField(gcMgr, "isConnecting")) {
+                                    Log.i(TAG, "StarryP2pGuard: " + pathTag + " deferred reconnect skipped (already connecting)");
+                                    return;
+                                }
+                                XposedHelpers.setBooleanField(gcMgr, "isConnecting", true);
+                            }
+                            sP2pConnectingSinceMs = SystemClock.uptimeMillis();
+                            try {
+                                Object xjMgr = XposedHelpers.getObjectField(gcMgr, "mXjWifiManager");
+                                if (xjMgr != null) {
+                                    XposedHelpers.callMethod(xjMgr, "a", goIpArg);
+                                }
+                            } catch (Throwable ignored) {}
+                            try {
+                                XposedHelpers.callMethod(gcMgr, "e");
+                            } catch (Throwable ignored) {}
+
+                            XposedHelpers.setObjectField(gcMgr, "mNetWork", targetSsid);
+                            XposedHelpers.setObjectField(gcMgr, "mIdentifier", identifier);
+                            XposedHelpers.setIntField(gcMgr, "mPeerPort", port);
+                            XposedHelpers.setObjectField(gcMgr, "mPassphrase", passphrase);
+                            XposedHelpers.setIntField(gcMgr, "mFreq", freq);
+                            if (isHPath && peerMac != null && !peerMac.isEmpty()) {
+                                XposedHelpers.setObjectField(gcMgr, "mPeerGoMac", peerMac);
+                            }
+
+                            WifiP2pConfig.Builder builder = new WifiP2pConfig.Builder()
+                                    .setPassphrase(passphrase);
+                            if (freq > 0) {
+                                builder.setGroupOperatingFrequency(freq);
+                            }
+                            if (isHPath) {
+                                if (peerMac != null && !peerMac.isEmpty()) {
+                                    builder.setDeviceAddress(MacAddress.fromString(peerMac));
+                                }
+                                XposedHelpers.callMethod(gcMgr, "E", builder, targetSsid);
+                            } else {
+                                try {
+                                    builder.setNetworkName(targetSsid);
+                                } catch (IllegalArgumentException iae) {
+                                    XposedHelpers.callMethod(gcMgr, "E", builder, targetSsid);
+                                }
+                            }
+                            WifiP2pConfig cfg = builder.build();
+                            p2pMgr.connect(p2pCh, cfg, (WifiP2pManager.ActionListener) gcMgr);
+                            Log.i(TAG, "StarryP2pGuard: " + pathTag + " deferred connect() issued ssid="
+                                    + targetSsid + " freq=" + freq + " isH=" + isHPath);
+                        } catch (Throwable t) {
+                            try { XposedHelpers.setBooleanField(gcMgr, "isConnecting", false); } catch (Throwable ignored) {}
+                            sP2pConnectingSinceMs = 0L;
+                            Log.w(TAG, "StarryP2pGuard: " + pathTag + " deferred connect() err", t);
+                        }
+                    }
+                }, 450L);
+            }
+        };
+
         try {
-            Class<?> afh = XposedHelpers.findClassIfExists("af.h", lpparam.classLoader);
+            p2pMgr.removeGroup(p2pCh, new WifiP2pManager.ActionListener() {
+                @Override
+                public void onSuccess() {
+                    Log.i(TAG, "StarryP2pGuard: " + pathTag + " removeGroup onSuccess -> scheduling reconnect");
+                    scheduleReconnect.run();
+                }
+
+                @Override
+                public void onFailure(int reason) {
+                    Log.i(TAG, "StarryP2pGuard: " + pathTag + " removeGroup onFailure(" + reason + ") -> scheduling reconnect");
+                    scheduleReconnect.run();
+                }
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "StarryP2pGuard: " + pathTag + " removeGroup call err, scheduling reconnect anyway", t);
+            scheduleReconnect.run();
+        }
+        return true;
+    }
+
+    private static void hookStarryP2pStability(final XC_LoadPackage.LoadPackageParam lpparam) {
+        // 1. af.h (WiFiP2pGCManager): short-circuit tryShellConnect 38.4s block, break stale SSID/BUSY deadlock, fix G() & H()
+        try {
+            final Class<?> afh = XposedHelpers.findClassIfExists("af.h", lpparam.classLoader);
             if (afh != null
                     && hasDeclaredField(afh, "mPeerGoMac")
                     && hasDeclaredField(afh, "mNetWork")
@@ -1094,6 +1368,40 @@ public class PermHook implements IXposedHookLoadPackage {
                 }
 
                 try {
+                    XposedHelpers.findAndHookMethod(afh, "G",
+                            String.class, String.class, byte[].class, int.class,
+                            int.class, String.class, WifiP2pGroup.class,
+                            new XC_MethodHook() {
+                                @Override
+                                protected void beforeHookedMethod(MethodHookParam param) {
+                                    try {
+                                        WifiP2pGroup group = (WifiP2pGroup) param.args[6];
+                                        if (group == null) return;
+                                        boolean handled = handleP2pGroupInfoInConnect(
+                                                param.thisObject,
+                                                lpparam.classLoader,
+                                                (String) param.args[0],
+                                                (String) param.args[1],
+                                                (byte[]) param.args[2],
+                                                (Integer) param.args[3],
+                                                (Integer) param.args[4],
+                                                (String) param.args[5],
+                                                null,
+                                                group,
+                                                false);
+                                        if (handled) {
+                                            param.setResult(null);
+                                        }
+                                    } catch (Throwable t) {
+                                        Log.w(TAG, "StarryP2pGuard: af.h.G hook err", t);
+                                    }
+                                }
+                            });
+                } catch (Throwable t) {
+                    Log.w(TAG, "StarryP2pGuard: hook af.h.G err", t);
+                }
+
+                try {
                     XposedHelpers.findAndHookMethod(afh, "H",
                             String.class, String.class, byte[].class, int.class,
                             String.class, String.class, int.class, WifiP2pGroup.class,
@@ -1103,42 +1411,21 @@ public class PermHook implements IXposedHookLoadPackage {
                                     try {
                                         WifiP2pGroup group = (WifiP2pGroup) param.args[7];
                                         if (group == null) return;
-                                        String targetSsid = (String) param.args[1];
-                                        String networkName = group.getNetworkName();
-                                        if (networkName == null || !networkName.equals(targetSsid)) return;
-                                        WifiP2pDevice owner = group.getOwner();
-                                        if (owner == null) return;
-
-                                        String localIp = (String) XposedHelpers.callMethod(param.thisObject, "D");
-                                        if (localIp == null || localIp.isEmpty()) {
-                                            Log.i(TAG, "StarryP2pGuard: af.h.H zombie group (no p2p0 IP), removing group ssid=" + targetSsid);
-                                            XposedHelpers.setBooleanField(param.thisObject, "isConnecting", false);
-                                            XposedHelpers.setObjectField(param.thisObject, "mPeerGoMac", owner.deviceAddress);
-                                            try {
-                                                XposedHelpers.callMethod(param.thisObject, "C");
-                                            } catch (Throwable ignored) {}
-                                            XposedHelpers.setObjectField(param.thisObject, "mPeerGoMac", null);
-                                            XposedHelpers.setObjectField(param.thisObject, "mNetWork", null);
-                                            XposedHelpers.setBooleanField(param.thisObject, "isConnecting", false);
+                                        boolean handled = handleP2pGroupInfoInConnect(
+                                                param.thisObject,
+                                                lpparam.classLoader,
+                                                (String) param.args[0],
+                                                (String) param.args[1],
+                                                (byte[]) param.args[2],
+                                                (Integer) param.args[3],
+                                                (Integer) param.args[6],
+                                                (String) param.args[4],
+                                                (String) param.args[5],
+                                                group,
+                                                true);
+                                        if (handled) {
                                             param.setResult(null);
-                                            return;
                                         }
-
-                                        String goIpArg = (String) param.args[0];
-                                        String resolvedGoIp = (goIpArg == null || goIpArg.trim().isEmpty())
-                                                ? "192.168.49.1" : goIpArg.trim();
-                                        byte[] identifier = (byte[]) param.args[2];
-                                        int port = (Integer) param.args[3];
-
-                                        XposedHelpers.setObjectField(param.thisObject, "mPeerGoMac", owner.deviceAddress);
-                                        XposedHelpers.setObjectField(param.thisObject, "mNetWork", targetSsid);
-                                        XposedHelpers.setObjectField(param.thisObject, "mIdentifier", identifier);
-                                        XposedHelpers.setIntField(param.thisObject, "mPeerPort", port);
-                                        XposedHelpers.setBooleanField(param.thisObject, "isConnecting", false);
-                                        XposedHelpers.callMethod(param.thisObject, "K", port, resolvedGoIp, owner.deviceAddress, localIp);
-                                        Log.i(TAG, "StarryP2pGuard: af.h.H fixed reuse goIp=" + resolvedGoIp
-                                                + " localIp=" + localIp + " owner=" + owner.deviceAddress);
-                                        param.setResult(null);
                                     } catch (Throwable t) {
                                         Log.w(TAG, "StarryP2pGuard: af.h.H hook err", t);
                                     }
@@ -1147,7 +1434,37 @@ public class PermHook implements IXposedHookLoadPackage {
                 } catch (Throwable t) {
                     Log.w(TAG, "StarryP2pGuard: hook af.h.H err", t);
                 }
-                Log.i(TAG, "StarryP2pGuard: hooked af.h (tryShellConnect, A, B, H)");
+
+                try {
+                    Class<?> afhb = XposedHelpers.findClassIfExists("af.h$b", lpparam.classLoader);
+                    if (afhb != null) {
+                        XposedHelpers.findAndHookMethod(afhb, "onFailure", int.class, new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                try {
+                                    int code = (Integer) param.args[0];
+                                    if (code == WifiP2pManager.BUSY && isStarryHighChannelEmpty(lpparam.classLoader)) {
+                                        Object outer = resolveOuterAfh(param.thisObject, afh);
+                                        if (outer != null) {
+                                            bestEffortCancelAndRemoveP2p(outer, false);
+                                            XposedHelpers.setObjectField(outer, "mPeerGoMac", null);
+                                            XposedHelpers.setObjectField(outer, "mNetWork", null);
+                                            XposedHelpers.setBooleanField(outer, "isConnecting", false);
+                                            sP2pConnectingSinceMs = 0L;
+                                            Log.i(TAG, "StarryP2pGuard: af.h$b.onFailure(BUSY) cancelled pending connect & cleared P2P lock");
+                                        }
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "StarryP2pGuard: af.h$b.onFailure hook err", t);
+                                }
+                            }
+                        });
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "StarryP2pGuard: hook af.h$b.onFailure err", t);
+                }
+
+                Log.i(TAG, "StarryP2pGuard: hooked af.h (tryShellConnect, A, B, G, H, $b.onFailure)");
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hookStarryP2pStability af.h err " + t);
@@ -1264,6 +1581,208 @@ public class PermHook implements IXposedHookLoadPackage {
             }
         } catch (Throwable t) {
             XposedBridge.log(TAG + ": hookStarryP2pStability u6.f err " + t);
+        }
+    }
+
+    // ==================== StarryNet UIBC + AudioRecord fixedVolume + No-AEC/NS + AudioFocus Synthesis ====================
+
+    private static boolean isMapProcessName(String pkg) {
+        if (pkg == null) return false;
+        return "com.autonavi.minimap".equals(pkg)
+                || "com.baidu.BaiduMap".equals(pkg)
+                || "com.tencent.map".equals(pkg);
+    }
+
+    private static String pickActiveAudioProcessName(Map<?, ?> activeMap) {
+        if (activeMap == null || activeMap.isEmpty()) return null;
+        String fallbackMap = null;
+        for (Map.Entry<?, ?> entry : activeMap.entrySet()) {
+            Object k = entry.getKey();
+            String proc = (k instanceof String) ? ((String) k).trim() : null;
+            if (proc == null || proc.isEmpty() || "com.upuphone.starrynet".equals(proc)) {
+                continue;
+            }
+            if (isMapProcessName(proc)) {
+                if (fallbackMap == null) fallbackMap = proc;
+            } else {
+                return proc;
+            }
+        }
+        return fallbackMap;
+    }
+
+    private static void hookStarryUibcAndAudio(final XC_LoadPackage.LoadPackageParam lpparam) {
+        // 1. Scoped pd.j.c() privilege elevation (ONLY active inside mb.f.<init> and gd.f.H0)
+        try {
+            Class<?> pdj = XposedHelpers.findClassIfExists("pd.j", lpparam.classLoader);
+            if (pdj != null && hasDeclaredField(pdj, "mIsSysApp")) {
+                XposedHelpers.findAndHookMethod(pdj, "c", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        if (Boolean.TRUE.equals(sAllowSysAppPrivilege.get())) {
+                            param.setResult(Boolean.TRUE);
+                        }
+                    }
+                });
+                Log.i(TAG, "StarryUibcFix: hooked pd.j.c() (scoped ThreadLocal elevation)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook pd.j.c err " + t);
+        }
+
+        // 2. mb.f.<init>() — unlock InputManager.injectInputEvent for Rear-Seat Care (AutoPadCare) remote touch & back key
+        try {
+            Class<?> mbf = XposedHelpers.findClassIfExists("mb.f", lpparam.classLoader);
+            if (mbf != null && hasDeclaredField(mbf, "injectInputEventMethod")) {
+                XposedHelpers.findAndHookConstructor(mbf, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        sAllowSysAppPrivilege.set(Boolean.TRUE);
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        sAllowSysAppPrivilege.remove();
+                        try {
+                            Object self = param.thisObject;
+                            Object im = XposedHelpers.getObjectField(self, "inputManager");
+                            Object inj = XposedHelpers.getObjectField(self, "injectInputEventMethod");
+                            if (im == null || inj == null) {
+                                XposedHelpers.setObjectField(self, "inputManager", XposedHelpers.callMethod(self, "b"));
+                                XposedHelpers.setObjectField(self, "injectInputEventMethod", XposedHelpers.callMethod(self, "a"));
+                                XposedHelpers.setObjectField(self, "keyEventSetDisplayIdMethod", XposedHelpers.callMethod(self, "c"));
+                                XposedHelpers.setObjectField(self, "motionEventSetDisplayIdMethod", XposedHelpers.callMethod(self, "d"));
+                                im = XposedHelpers.getObjectField(self, "inputManager");
+                                inj = XposedHelpers.getObjectField(self, "injectInputEventMethod");
+                            }
+                            boolean ready = (im != null && inj != null);
+                            Log.i(TAG, "StarryUibcFix: mb.f ready=" + ready
+                                    + " inputManager=" + (im != null) + " injectMethod=" + (inj != null));
+                        } catch (Throwable t) {
+                            Log.w(TAG, "StarryUibcFix: mb.f afterHook err", t);
+                        }
+                    }
+                });
+                Log.i(TAG, "StarryUibcFix: hooked mb.f.<init>()");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook mb.f.<init> err " + t);
+        }
+
+        // 3. gd.f.H0(ib.c) + gd.b.c(...) + gd.c.a(int) — fixedVolume AudioRecord & skip AEC/NS on REMOTE_SUBMIX (8)
+        try {
+            Class<?> gdf = XposedHelpers.findClassIfExists("gd.f", lpparam.classLoader);
+            Class<?> ibc = XposedHelpers.findClassIfExists("ib.c", lpparam.classLoader);
+            if (gdf != null && ibc != null && hasDeclaredField(gdf, "mAudioSourceType")) {
+                XposedHelpers.findAndHookMethod(gdf, "H0", ibc, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        sAllowSysAppPrivilege.set(Boolean.TRUE);
+                        sCurrentAudioSource.set(param.thisObject);
+                    }
+
+                    @Override
+                    protected void afterHookedMethod(MethodHookParam param) {
+                        sAllowSysAppPrivilege.remove();
+                        sCurrentAudioSource.remove();
+                    }
+                });
+                Log.i(TAG, "StarryAudioFix: hooked gd.f.H0(ib.c)");
+            }
+
+            Class<?> gdb = XposedHelpers.findClassIfExists("gd.b", lpparam.classLoader);
+            if (gdb != null) {
+                XposedHelpers.findAndHookMethod(gdb, "c",
+                        int.class, int.class, int.class, int.class, int.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void afterHookedMethod(MethodHookParam param) {
+                                if (param.getResult() == null) {
+                                    try {
+                                        int source = (Integer) param.args[0];
+                                        int rate = (Integer) param.args[1];
+                                        int ch = (Integer) param.args[2];
+                                        int fmt = (Integer) param.args[3];
+                                        int bufSize = (Integer) param.args[4];
+                                        AudioRecord fallback = new AudioRecord(source, rate, ch, fmt, bufSize);
+                                        param.setResult(fallback);
+                                        Log.w(TAG, "StarryAudioFix: gd.b.c returned null, fallback AudioRecord source="
+                                                + source + " state=" + fallback.getState());
+                                    } catch (Throwable t) {
+                                        Log.w(TAG, "StarryAudioFix: gd.b.c fallback err", t);
+                                    }
+                                }
+                            }
+                        });
+                Log.i(TAG, "StarryAudioFix: hooked gd.b.c fallback");
+            }
+
+            Class<?> gdc = XposedHelpers.findClassIfExists("gd.c", lpparam.classLoader);
+            if (gdc != null && hasDeclaredField(gdc, "mShouldEnableAec")) {
+                XposedHelpers.findAndHookMethod(gdc, "a", int.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) {
+                        try {
+                            Object audioSrc = sCurrentAudioSource.get();
+                            if (audioSrc == null) return;
+                            int srcType = XposedHelpers.getIntField(audioSrc, "mAudioSourceType");
+                            if (srcType == 8) { // MediaRecorder.AudioSource.REMOTE_SUBMIX
+                                int sessionId = (Integer) param.args[0];
+                                Log.i(TAG, "StarryAudioFix: skipped AEC/NS on REMOTE_SUBMIX session=" + sessionId);
+                                param.setResult(null);
+                            }
+                        } catch (Throwable t) {
+                            Log.w(TAG, "StarryAudioFix: gd.c.a hook err", t);
+                        }
+                    }
+                });
+                Log.i(TAG, "StarryAudioFix: hooked gd.c.a(int) (skip AEC/NS on REMOTE_SUBMIX)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hookStarryAudio gd.* err " + t);
+        }
+
+        // 4. fb.b.G(cb.b, wa.a$b, int, boolean, boolean) — synthesize AF stack on HyperOS so car receives playAudio(GAIN)
+        try {
+            Class<?> fbb = XposedHelpers.findClassIfExists("fb.b", lpparam.classLoader);
+            final Class<?> cbb = XposedHelpers.findClassIfExists("cb.b", lpparam.classLoader);
+            Class<?> waab = XposedHelpers.findClassIfExists("wa.a$b", lpparam.classLoader);
+            if (fbb != null && cbb != null && waab != null) {
+                XposedHelpers.findAndHookMethod(fbb, "G",
+                        cbb, waab, int.class, boolean.class, boolean.class,
+                        new XC_MethodHook() {
+                            @Override
+                            protected void beforeHookedMethod(MethodHookParam param) {
+                                try {
+                                    Object afStack = param.args[0];
+                                    Object activeAudio = param.args[1];
+                                    boolean isSinkAFLost = Boolean.TRUE.equals(param.args[3]);
+                                    if (isSinkAFLost || activeAudio == null) return;
+                                    if (!Boolean.TRUE.equals(XposedHelpers.callMethod(activeAudio, "f"))) return;
+                                    boolean afEmpty = (afStack == null)
+                                            || Boolean.TRUE.equals(XposedHelpers.callMethod(afStack, "e"));
+                                    if (!afEmpty) return;
+
+                                    Object mapObj = XposedHelpers.callMethod(activeAudio, "e");
+                                    if (!(mapObj instanceof Map)) return;
+                                    String procName = pickActiveAudioProcessName((Map<?, ?>) mapObj);
+                                    if (procName == null || procName.isEmpty()) return;
+
+                                    Object synth = XposedHelpers.callStaticMethod(cbb, "j", procName + "_1");
+                                    if (synth != null) {
+                                        param.args[0] = synth;
+                                        Log.i(TAG, "StarryAudioFix: synthesized AF stack pkg=" + procName
+                                                + " -> playAudio(GAIN)");
+                                    }
+                                } catch (Throwable t) {
+                                    Log.w(TAG, "StarryAudioFix: fb.b.G hook err", t);
+                                }
+                            }
+                        });
+                Log.i(TAG, "StarryAudioFix: hooked fb.b.G (HyperOS AF stack synthesis)");
+            }
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + ": hook fb.b.G err " + t);
         }
     }
 

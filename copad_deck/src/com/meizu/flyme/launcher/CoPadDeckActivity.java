@@ -9,8 +9,10 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.content.res.Configuration;
+import android.database.ContentObserver;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,6 +20,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -112,6 +115,7 @@ public class CoPadDeckActivity extends Activity {
     private static final String NANNY_ACTION = "com.flyme.octonanny.service.NannyService";
     private static final String IFACE_DESC = "com.flyme.octonanny.INannyInterface";
     private static final String CB_DESC = "com.flyme.octonanny.INannyCallback";
+    private static final String KEY_PAD_AUDIO_POLICY_LINK = "pad_audio_policy_link";
 
     private static final int TX_INIT_BOOL = 1;
     private static final int TX_CHANGE_BOOL = 2;
@@ -194,6 +198,15 @@ public class CoPadDeckActivity extends Activity {
     private IBinder mNannyBinder;
     private boolean mIsBound = false;
     private boolean mTimeReceiverRegistered = false;
+    private boolean mAudioPolicyObserverRegistered = false;
+
+    private final ContentObserver mAudioPolicyObserver = new ContentObserver(mHandler) {
+        @Override
+        public void onChange(boolean selfChange) {
+            mAudioCast = readPadAudioPolicyLink();
+            updateQuickPills();
+        }
+    };
 
     private final Binder mNannyCallback = new Binder() {
         @Override
@@ -273,10 +286,10 @@ public class CoPadDeckActivity extends Activity {
                     return true;
                 }
                 case CB_CASTING_CHANGED: {
-                    final boolean casting = data.readInt() != 0;
+                    data.readInt(); // real audio-cast state is governed by pad_audio_policy_link
                     mHandler.post(new Runnable() {
                         @Override public void run() {
-                            mAudioCast = casting;
+                            mAudioCast = readPadAudioPolicyLink();
                             updateQuickPills();
                         }
                     });
@@ -361,9 +374,11 @@ public class CoPadDeckActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         CoPadDeckApp.ensureWidgetManagerInit(getApplication());
+        mAudioCast = readPadAudioPolicyLink();
         setupEdgeToEdgeWindow();
         buildContentView();
         registerTimeReceiver();
+        registerAudioPolicyObserver();
         bindNannyService();
     }
 
@@ -1083,22 +1098,29 @@ public class CoPadDeckActivity extends Activity {
         }
     }
 
-    private boolean queryIsDeviceCasting() {
-        IBinder b = mNannyBinder;
-        if (b == null) return false;
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
+    private boolean readPadAudioPolicyLink() {
         try {
-            data.writeInterfaceToken(IFACE_DESC);
-            b.transact(TX_IS_DEVICE_CASTING, data, reply, 0);
-            reply.readException();
-            return reply.readInt() != 0;
+            return Settings.Global.getInt(getContentResolver(), KEY_PAD_AUDIO_POLICY_LINK, 1) == 1;
         } catch (Throwable t) {
-            return false;
-        } finally {
-            data.recycle();
-            reply.recycle();
+            return true;
         }
+    }
+
+    private void registerAudioPolicyObserver() {
+        if (mAudioPolicyObserverRegistered) return;
+        try {
+            Uri uri = Settings.Global.getUriFor(KEY_PAD_AUDIO_POLICY_LINK);
+            if (uri != null) {
+                getContentResolver().registerContentObserver(uri, false, mAudioPolicyObserver);
+                mAudioPolicyObserverRegistered = true;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "registerAudioPolicyObserver err", t);
+        }
+    }
+
+    private boolean queryIsDeviceCasting() {
+        return readPadAudioPolicyLink();
     }
 
     private void toggleAudioCast(boolean enable) {
@@ -1111,8 +1133,14 @@ public class CoPadDeckActivity extends Activity {
             data.writeInt(enable ? 1 : 0);
             b.transact(TX_TOGGLE_AUDIO_CAST, data, reply, 0);
             reply.readException();
-            mAudioCast = enable;
+            mAudioCast = readPadAudioPolicyLink();
             updateQuickPills();
+            mHandler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    mAudioCast = readPadAudioPolicyLink();
+                    updateQuickPills();
+                }
+            }, 250L);
         } catch (Throwable t) {
             Log.e(TAG, "toggleAudioCast error", t);
         } finally {
@@ -1232,6 +1260,8 @@ public class CoPadDeckActivity extends Activity {
     protected void onResume() {
         super.onResume();
         updateClock();
+        mAudioCast = readPadAudioPolicyLink();
+        updateQuickPills();
         refreshEcoWidgets();
         if (mNannyBinder == null) {
             bindNannyService();
@@ -1250,6 +1280,10 @@ public class CoPadDeckActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (mAudioPolicyObserverRegistered) {
+            try { getContentResolver().unregisterContentObserver(mAudioPolicyObserver); } catch (Throwable ignored) {}
+            mAudioPolicyObserverRegistered = false;
+        }
         if (mTimeReceiverRegistered) {
             try { unregisterReceiver(mTimeReceiver); } catch (Throwable ignored) {}
             mTimeReceiverRegistered = false;

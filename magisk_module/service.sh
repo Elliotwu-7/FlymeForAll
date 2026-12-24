@@ -18,27 +18,31 @@ for p in $PKGS; do
   appops set "$p" 10021 allow >/dev/null 2>&1
 done
 
-# Explicit Doze / AppOps / Xiaomi Millet & PowerKeeper anti-freeze hardening for com.upuphone.starrynet
-# Prevents HyperOS/MIUI screen-off freezer from killing StarryNet WS heartbeats (10-45s drops)
-dumpsys deviceidle whitelist +com.upuphone.starrynet >/dev/null 2>&1 || true
-cmd deviceidle whitelist +com.upuphone.starrynet >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet WAKE_LOCK allow >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet 10008 allow >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet 10020 allow >/dev/null 2>&1 || true
-cmd appops set com.upuphone.starrynet 10021 allow >/dev/null 2>&1 || true
-am set-standby-bucket com.upuphone.starrynet active >/dev/null 2>&1 || true
-am set-inactive com.upuphone.starrynet false >/dev/null 2>&1 || true
-# MIUI / HyperOS PowerKeeper & Millet per-package "No restrictions" exemption (idempotent, fault-tolerant)
-content update --uri content://com.miui.powerkeeper.configure/userTable \
-  --bind bgControl:s:noRestrict \
-  --where "pkgName='com.upuphone.starrynet'" >/dev/null 2>&1 || true
-content call --uri content://com.miui.powerkeeper.configure \
-  --method updateAppConfigure \
-  --extra pkgName:s:com.upuphone.starrynet \
-  --extra bgControl:s:noRestrict >/dev/null 2>&1 || true
-cmd millet set_pkg_white com.upuphone.starrynet >/dev/null 2>&1 || true
+CORE="com.upuphone.starrynet com.flyme.linkUnion com.flyme.auto.launcherflow com.flyme.auto.cast com.flyme.virtualdevice com.flyme.linkcompat.keeper com.flyme.octonanny com.meizu.flyme.launcher"
+
+# Explicit Doze / AppOps / Xiaomi Millet & PowerKeeper anti-freeze hardening for all 8 core packages
+# Prevents HyperOS/MIUI screen-off freezer from killing StarryNet WS heartbeats or Co Pad services
+for p in $CORE; do
+  dumpsys deviceidle whitelist +"$p" >/dev/null 2>&1 || true
+  cmd deviceidle whitelist +"$p" >/dev/null 2>&1 || true
+  cmd appops set "$p" RUN_IN_BACKGROUND allow >/dev/null 2>&1 || true
+  cmd appops set "$p" RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1 || true
+  cmd appops set "$p" WAKE_LOCK allow >/dev/null 2>&1 || true
+  cmd appops set "$p" 10008 allow >/dev/null 2>&1 || true
+  cmd appops set "$p" 10020 allow >/dev/null 2>&1 || true
+  cmd appops set "$p" 10021 allow >/dev/null 2>&1 || true
+  am set-standby-bucket "$p" active >/dev/null 2>&1 || true
+  am set-inactive "$p" false >/dev/null 2>&1 || true
+  # MIUI / HyperOS PowerKeeper & Millet per-package "No restrictions" exemption (idempotent, fault-tolerant)
+  content update --uri content://com.miui.powerkeeper.configure/userTable \
+    --bind bgControl:s:noRestrict \
+    --where "pkgName='$p'" >/dev/null 2>&1 || true
+  content call --uri content://com.miui.powerkeeper.configure \
+    --method updateAppConfigure \
+    --extra pkgName:s:"$p" \
+    --extra bgControl:s:noRestrict >/dev/null 2>&1 || true
+  cmd millet set_pkg_white "$p" >/dev/null 2>&1 || true
+done
 
 # Ensure background/screen-off BLE scanning is never throttled by foreground-only location appops
 for p in com.upuphone.starrynet com.flyme.linkUnion; do
@@ -50,7 +54,6 @@ done
 am broadcast -n com.flyme.linkcompat.keeper/.DiagReceiver -a com.flyme.linkcompat.keeper.DIAG --es cmd whitelist_bg_loc >/dev/null 2>&1
 sleep 2
 
-CORE="com.upuphone.starrynet com.flyme.linkUnion com.flyme.auto.launcherflow com.flyme.auto.cast com.flyme.virtualdevice com.flyme.linkcompat.keeper com.flyme.octonanny com.meizu.flyme.launcher"
 for p in $CORE; do
   for perm in \
     android.permission.BLUETOOTH_CONNECT \

@@ -4,11 +4,14 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.database.ContentObserver;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
+import android.provider.Settings;
 import android.util.Log;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -16,6 +19,7 @@ public class NannyClient {
     private static final String TAG = "FlymeNannyClient";
     private static final String IFACE_DESC = "com.flyme.octonanny.INannyInterface";
     private static final String CB_DESC = "com.flyme.octonanny.INannyCallback";
+    private static final String KEY_PAD_AUDIO_POLICY_LINK = "pad_audio_policy_link";
 
     // INannyInterface transaction codes
     private static final int TX_INIT_BOOL = 1;
@@ -205,7 +209,8 @@ public class NannyClient {
                     return true;
                 }
                 case CB_CASTING_CHANGED: {
-                    audioCast = data.readInt() != 0;
+                    data.readInt(); // consume binder payload; real audio-cast state comes from pad_audio_policy_link
+                    audioCast = readPadAudioPolicyLink();
                     reply.writeNoException();
                     notifyChanged();
                     return true;
@@ -257,9 +262,37 @@ public class NannyClient {
         }
     };
 
+    private final ContentObserver mAudioPolicyObserver;
+
     public NannyClient(Context context, Handler bgHandler) {
         this.mContext = context.getApplicationContext();
         this.mBgHandler = bgHandler;
+        this.audioCast = readPadAudioPolicyLink();
+        this.mAudioPolicyObserver = new ContentObserver(mMainHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                boolean cur = readPadAudioPolicyLink();
+                audioCast = cur;
+                Log.i(TAG, "pad_audio_policy_link changed -> " + cur);
+                notifyChanged();
+            }
+        };
+        try {
+            Uri uri = Settings.Global.getUriFor(KEY_PAD_AUDIO_POLICY_LINK);
+            if (uri != null) {
+                mContext.getContentResolver().registerContentObserver(uri, false, mAudioPolicyObserver);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "register pad_audio_policy_link observer err: " + t);
+        }
+    }
+
+    public boolean readPadAudioPolicyLink() {
+        try {
+            return Settings.Global.getInt(mContext.getContentResolver(), KEY_PAD_AUDIO_POLICY_LINK, 1) == 1;
+        } catch (Throwable t) {
+            return true;
+        }
     }
 
     public boolean isBound() { return mRemote != null; }
@@ -388,21 +421,7 @@ public class NannyClient {
     }
 
     private boolean queryCasting() {
-        IBinder r = mRemote;
-        if (r == null) return false;
-        Parcel d = Parcel.obtain();
-        Parcel rep = Parcel.obtain();
-        try {
-            d.writeInterfaceToken(IFACE_DESC);
-            r.transact(TX_IS_DEVICE_CASTING, d, rep, 0);
-            rep.readException();
-            return rep.readInt() != 0;
-        } catch (Throwable t) {
-            return false;
-        } finally {
-            rep.recycle();
-            d.recycle();
-        }
+        return readPadAudioPolicyLink();
     }
 
     private void initFunc(int tx, String type) {
@@ -625,7 +644,7 @@ public class NannyClient {
         mBgHandler.post(() -> {
             IBinder r = mRemote;
             if (r == null) { bindNow(); return; }
-            boolean next = !audioCast;
+            boolean next = !readPadAudioPolicyLink();
             Parcel d = Parcel.obtain();
             Parcel rep = Parcel.obtain();
             try {
@@ -633,8 +652,12 @@ public class NannyClient {
                 d.writeInt(next ? 1 : 0);
                 r.transact(TX_TOGGLE_AUDIO_CAST, d, rep, 0);
                 rep.readException();
-                audioCast = next;
+                audioCast = readPadAudioPolicyLink();
                 notifyChanged();
+                mMainHandler.postDelayed(() -> {
+                    audioCast = readPadAudioPolicyLink();
+                    notifyChanged();
+                }, 250L);
             } catch (Throwable t) {
                 Log.e(TAG, "toggleAudioCast err: " + t);
             } finally {

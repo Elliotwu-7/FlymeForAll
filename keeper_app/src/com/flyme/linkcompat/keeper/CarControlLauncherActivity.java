@@ -3,10 +3,15 @@ package com.flyme.linkcompat.keeper;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.appwidget.AppWidgetManager;
+import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -18,12 +23,23 @@ import android.widget.Toast;
 import java.util.Locale;
 
 public class CarControlLauncherActivity extends Activity {
-    private TextView tvStatus, tvTemp, tvWind, tvCarVol;
+    private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
+
+    private TextView tvStatus, tvTemp, tvWind, tvCarVol, tvPadVol, btnPadMute;
     private TextView btnHvac, btnHvacBack, btnHvacAuto, btnHvacSync, btnAmbient, btnReading, btnAudio;
     private TextView btnHeatFR, btnVentFR, btnMassageFR;
     private TextView btnHeatBL, btnVentBL, btnMassageBL;
     private TextView btnHeatBR, btnVentBR, btnMassageBR;
+    private AudioManager mAudioManager;
+    private int mSavedPadVolBeforeMute = -1;
+    private boolean mVolReceiverRegistered = false;
     private final Runnable mRefresh = this::refreshUi;
+    private final BroadcastReceiver mVolReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshPadVolumeUi();
+        }
+    };
 
     private int dp(int v) {
         return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
@@ -77,6 +93,7 @@ public class CarControlLauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        mAudioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         getWindow().setStatusBarColor(0xFF0B0F17);
         getWindow().setNavigationBarColor(0xFF0B0F17);
 
@@ -196,8 +213,8 @@ public class CarControlLauncherActivity extends Activity {
         r1b.addView(btnReading, equalLp());
         hvacCard.addView(r1b, rowTop);
 
-        // Card 2: Car Media Volume & Audio Cast
-        LinearLayout audioCard = makeCard(root, "车机媒体音量与声音流转");
+        // Card 2: Car & Pad Volume Control + Audio Cast
+        LinearLayout audioCard = makeCard(root, "音量控制与声音流转");
         LinearLayout rAudio = new LinearLayout(this);
         rAudio.setOrientation(LinearLayout.HORIZONTAL);
         TextView btnVolDown = makeBtn("车机音量 －", 0xFF242C3D, 0xFF354057, 14, v -> { if (nc() != null) nc().stepMediaVol(-2); });
@@ -209,6 +226,18 @@ public class CarControlLauncherActivity extends Activity {
         rAudio.addView(btnVolUp, equalLp());
         rAudio.addView(btnAudio, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f));
         audioCard.addView(rAudio);
+
+        LinearLayout rPadAudio = new LinearLayout(this);
+        rPadAudio.setOrientation(LinearLayout.HORIZONTAL);
+        TextView btnPadVolDown = makeBtn("平板音量 －", 0xFF242C3D, 0xFF354057, 14, v -> stepPadVolume(-1));
+        tvPadVol = makeBtn("平板音量 50%", 0xFF1A2233, 0xFF2D3A52, 15, v -> refreshPadVolumeUi());
+        TextView btnPadVolUp = makeBtn("平板音量 ＋", 0xFF242C3D, 0xFF354057, 14, v -> stepPadVolume(1));
+        btnPadMute = makeBtn("平板静音", 0xFF242C3D, 0xFF354057, 14, v -> togglePadMute());
+        rPadAudio.addView(btnPadVolDown, equalLp());
+        rPadAudio.addView(tvPadVol, equalLp());
+        rPadAudio.addView(btnPadVolUp, equalLp());
+        rPadAudio.addView(btnPadMute, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f));
+        audioCard.addView(rPadAudio, rowTop);
 
         // Card 3: Full Seat Comfort (Front-Right + Rear-Left + Rear-Right: Heat / Vent / Massage)
         LinearLayout seatCard = makeCard(root, "全车座椅舒享（副驾 / 后排左侧 / 后排右侧）");
@@ -312,9 +341,70 @@ public class CarControlLauncherActivity extends Activity {
         Toast.makeText(this, "请双指捏合桌面 → 添加小部件 → 选择「" + label + "」", Toast.LENGTH_LONG).show();
     }
 
+    private void stepPadVolume(int direction) {
+        if (mAudioManager == null) return;
+        try {
+            int max = mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) return;
+            int cur = mAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int step = Math.max(1, Math.round(max * 0.07f));
+            int next = Math.max(0, Math.min(max, cur + direction * step));
+            if (next > 0) {
+                mSavedPadVolBeforeMute = next;
+            }
+            mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0);
+            refreshPadVolumeUi();
+        } catch (Throwable ignored) {}
+    }
+
+    private void togglePadMute() {
+        if (mAudioManager == null) return;
+        try {
+            int max = mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            if (max <= 0) return;
+            int cur = mAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            if (cur > 0) {
+                mSavedPadVolBeforeMute = cur;
+                mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0);
+            } else {
+                int restore = (mSavedPadVolBeforeMute > 0 && mSavedPadVolBeforeMute <= max)
+                        ? mSavedPadVolBeforeMute
+                        : Math.max(1, Math.round(max * 0.5f));
+                mAudioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restore, 0);
+            }
+            refreshPadVolumeUi();
+        } catch (Throwable ignored) {}
+    }
+
+    private void refreshPadVolumeUi() {
+        if (mAudioManager == null || tvPadVol == null || btnPadMute == null) return;
+        try {
+            int max = mAudioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            int cur = mAudioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int pct = (max > 0) ? Math.max(0, Math.min(100, Math.round(cur * 100.0f / max))) : 0;
+            tvPadVol.setText("平板音量 " + pct + "%");
+            boolean muted = (cur == 0);
+            if (!muted) {
+                mSavedPadVolBeforeMute = cur;
+            }
+            setPill(btnPadMute, muted ? "已静音 · 点击恢复" : "平板静音", muted, true);
+        } catch (Throwable ignored) {}
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        if (!mVolReceiverRegistered) {
+            try {
+                IntentFilter filter = new IntentFilter(ACTION_VOLUME_CHANGED);
+                if (Build.VERSION.SDK_INT >= 33) {
+                    registerReceiver(mVolReceiver, filter, Context.RECEIVER_EXPORTED);
+                } else {
+                    registerReceiver(mVolReceiver, filter);
+                }
+                mVolReceiverRegistered = true;
+            } catch (Throwable ignored) {}
+        }
         NannyClient c = nc();
         if (c != null) {
             c.addListener(mRefresh);
@@ -326,6 +416,10 @@ public class CarControlLauncherActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (mVolReceiverRegistered) {
+            try { unregisterReceiver(mVolReceiver); } catch (Throwable ignored) {}
+            mVolReceiverRegistered = false;
+        }
         NannyClient c = nc();
         if (c != null) c.removeListener(mRefresh);
     }
@@ -366,6 +460,7 @@ public class CarControlLauncherActivity extends Activity {
 
         boolean aud = c != null && c.audioCast;
         setPill(btnAudio, aud ? "声音输出 · 车机音响" : "声音输出 · 平板本机", aud, false);
+        refreshPadVolumeUi();
 
         int hfr = c != null ? c.heatFR : 0;
         int vfr = c != null ? c.ventFR : 0;
